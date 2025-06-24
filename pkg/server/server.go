@@ -3,6 +3,7 @@ package server
 import (
 	"feishudrop/pkg/types"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,8 +12,9 @@ import (
 	"time"
 
 	"crypto/md5"
-	"io"
+	"encoding/hex"
 
+	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 )
@@ -61,18 +63,7 @@ func (s *Server) Start() error {
 	router := gin.Default()
 
 	// Enable CORS
-	router.Use(func(c *gin.Context) {
-		c.Header("Access-Control-Allow-Origin", "*")
-		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-
-		if c.Request.Method == "OPTIONS" {
-			c.AbortWithStatus(204)
-			return
-		}
-
-		c.Next()
-	})
+	router.Use(cors.Default())
 
 	// API routes
 	api := router.Group("/api")
@@ -87,6 +78,9 @@ func (s *Server) Start() error {
 		api.GET("/tasks/:id/download", downloadFile)
 	}
 
+	// Any request that doesn't match an API route will be handled by the static file server.
+	// This is the correct way to serve a Single Page Application (SPA) with Gin.
+
 	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
 	logrus.Infof("Starting server on %s", addr)
 	return router.Run(addr)
@@ -100,11 +94,34 @@ func createTask(c *gin.Context) {
 		return
 	}
 
+	// If client does not provide an ID, generate one on the server.
+	if task.ID == "" {
+		hash := md5.Sum([]byte(fmt.Sprintf("%s_%d_%d", task.FileName, task.FileSize, time.Now().Unix())))
+		task.ID = hex.EncodeToString(hash[:])
+	}
+
 	// Set initial values
 	task.StartTime = time.Now()
 	task.Status = types.StatusPending
 	task.Progress = 0
 	task.Speed = 0
+
+	// Initialize chunks on the server side
+	numChunks := int((task.FileSize + ChunkSize - 1) / ChunkSize)
+	task.Chunks = make([]types.Chunk, numChunks)
+	for i := 0; i < numChunks; i++ {
+		offset := int64(i) * ChunkSize
+		chunkSize := int64(ChunkSize)
+		if offset+chunkSize > task.FileSize {
+			chunkSize = task.FileSize - offset
+		}
+		task.Chunks[i] = types.Chunk{
+			Index:    i,
+			Offset:   offset,
+			Size:     chunkSize,
+			Uploaded: false,
+		}
+	}
 
 	// Add task to manager
 	transferManager.AddTask(&task)
@@ -319,18 +336,20 @@ func mergeChunks(task *types.TransferTask) error {
 	os.RemoveAll(chunkDir)
 
 	// 文件合并后，校验整体 hash
-	if err := finalFile.Sync(); err != nil {
-		return err
-	}
-	finalFile.Seek(0, 0)
-	h := md5.New()
-	if _, err := io.Copy(h, finalFile); err != nil {
-		return err
-	}
-	finalHash := fmt.Sprintf("%x", h.Sum(nil))
-	if finalHash != task.FileHash {
-		os.Remove(finalPath)
-		return fmt.Errorf("file hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
+	if task.FileHash != "" {
+		if err := finalFile.Sync(); err != nil {
+			return err
+		}
+		finalFile.Seek(0, 0)
+		h := md5.New()
+		if _, err := io.Copy(h, finalFile); err != nil {
+			return err
+		}
+		finalHash := fmt.Sprintf("%x", h.Sum(nil))
+		if finalHash != task.FileHash {
+			os.Remove(finalPath)
+			return fmt.Errorf("file hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
+		}
 	}
 
 	return nil

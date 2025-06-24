@@ -108,12 +108,20 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 	// 分块信息
 	numChunks := int((fileSize + ChunkSize - 1) / ChunkSize)
 	chunks := make([]types.Chunk, numChunks)
+
+	file, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to open file for hashing: %w", err)
+	}
+	defer file.Close()
+
 	for i := 0; i < numChunks; i++ {
 		offset := int64(i) * ChunkSize
 		chunkSize := ChunkSize
 		if offset+int64(chunkSize) > fileSize {
 			chunkSize = int(fileSize - offset)
 		}
+
 		chunks[i] = types.Chunk{
 			Index:    i,
 			Offset:   offset,
@@ -125,47 +133,100 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 	localTasks = append(localTasks, task)
 	c.SaveLocalTasks()
 
-	// Open file for reading
-	file, err := os.Open(filePath)
-	if err != nil {
-		return fmt.Errorf("failed to open file: %w", err)
-	}
-	defer file.Close()
+	// 使用协程并发上传分块
+	var wg sync.WaitGroup
+	numWorkers := 4 // 并发上传的协程数量
+	jobs := make(chan int, numChunks)
 
-	// Upload chunks
+	// Re-open file for concurrent reading
+	fileForUpload, err := os.Open(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to open file for upload: %w", err)
+	}
+	defer fileForUpload.Close()
+
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go c.chunkUploadWorker(serverAddr, task, &wg, jobs, fileMTime, fileForUpload)
+	}
+
 	for i := 0; i < numChunks; i++ {
-		// 检查本地状态
-		if task.Status == types.StatusPaused {
-			logrus.Infof("Task %s paused locally", task.ID)
-			c.SaveLocalTasks()
-			return nil
+		jobs <- i
+	}
+	close(jobs)
+
+	wg.Wait()
+
+	// 检查所有分块是否上传成功
+	allChunksUploaded := true
+	for _, chunk := range task.Chunks {
+		if !chunk.Uploaded {
+			allChunksUploaded = false
+			break
 		}
-		if task.Chunks[i].Uploaded {
+	}
+
+	if allChunksUploaded {
+		task.Status = types.StatusCompleted
+		logrus.Infof("All chunks uploaded successfully!")
+	} else {
+		task.Status = types.StatusFailed
+		logrus.Errorf("Some chunks failed to upload")
+	}
+
+	c.SaveLocalTasks()
+	return nil
+}
+
+// chunkUploadWorker 是一个并发上传分块的工作协程
+func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, wg *sync.WaitGroup, jobs <-chan int, fileMTime time.Time, file *os.File) {
+	defer wg.Done()
+
+	for chunkIndex := range jobs {
+		if task.Status == types.StatusPaused {
+			logrus.Infof("Task %s paused, worker exiting.", task.ID)
+			return
+		}
+
+		if task.Chunks[chunkIndex].Uploaded {
 			continue // 跳过已上传分块
 		}
-		offset := task.Chunks[i].Offset
-		chunkSize := int(task.Chunks[i].Size)
-		logrus.Infof("Uploading chunk %d/%d (offset: %d, size: %d)", i+1, numChunks, offset, chunkSize)
+
+		offset := task.Chunks[chunkIndex].Offset
+		chunkSize := int(task.Chunks[chunkIndex].Size)
+		logrus.Infof("Uploading chunk %d/%d (offset: %d, size: %d)", chunkIndex+1, len(task.Chunks), offset, chunkSize)
+
 		// 检查文件是否被修改
-		curInfo, err := os.Stat(filePath)
-		if err != nil || curInfo.Size() != fileSize || !curInfo.ModTime().Equal(fileMTime) {
+		curInfo, err := file.Stat()
+		if err != nil || curInfo.Size() != task.FileSize || !curInfo.ModTime().Equal(fileMTime) {
 			task.Status = types.StatusFailed
 			c.SaveLocalTasks()
-			return fmt.Errorf("file was modified during upload, aborting")
+			logrus.Errorf("File was modified during upload, aborting")
+			return
 		}
-		if err := c.uploadChunk(serverAddr, taskID, i, file, offset, chunkSize); err != nil {
-			task.Status = types.StatusFailed
-			c.SaveLocalTasks()
-			return fmt.Errorf("failed to upload chunk %d: %w", i, err)
+
+		const maxRetries = 3
+		var uploadErr error
+		for i := 0; i < maxRetries; i++ {
+			uploadErr = c.uploadChunk(serverAddr, task.ID, chunkIndex, file, offset, chunkSize)
+			if uploadErr == nil {
+				break
+			}
+			logrus.Warnf("Failed to upload chunk %d, retrying (%d/%d): %v", chunkIndex, i+1, maxRetries, uploadErr)
+			time.Sleep(time.Second * time.Duration(i+1)) // Exponential backoff
 		}
-		task.Chunks[i].Uploaded = true
+
+		if uploadErr != nil {
+			logrus.Errorf("Failed to upload chunk %d after %d retries: %v", chunkIndex, maxRetries, uploadErr)
+			continue
+		}
+
+		storeMu.Lock()
+		task.Chunks[chunkIndex].Uploaded = true
 		task.Progress += int64(chunkSize)
 		c.SaveLocalTasks()
+		storeMu.Unlock()
 	}
-	task.Status = types.StatusCompleted
-	c.SaveLocalTasks()
-	logrus.Infof("All chunks uploaded successfully!")
-	return nil
 }
 
 // 计算文件整体 MD5
