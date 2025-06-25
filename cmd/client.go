@@ -1,7 +1,7 @@
 package cmd
 
 import (
-	"feishudrop/pkg/client"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/client"
 
 	"github.com/spf13/cobra"
 )

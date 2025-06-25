@@ -2,7 +2,7 @@ package client
 
 import (
 	"encoding/json"
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 	"os"
 )
 

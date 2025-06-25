@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 
 	"github.com/sirupsen/logrus"
 )

@@ -1,7 +1,7 @@
 package main
 
 import (
-	"feishudrop/cmd"
+	"gitlab.feishuwg.com/feishu/feishudrop/cmd"
 	"log"
 )
 
