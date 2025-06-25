@@ -1,138 +1,32 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FeishuDrop Uploader</title>
-    <style>
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            line-height: 1.6;
-            color: #333;
-            max-width: 800px;
-            margin: 40px auto;
-            padding: 0 20px;
-            background-color: #f8f9fa;
-        }
-
-        .container {
-            background-color: #fff;
-            padding: 30px;
-            border-radius: 8px;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
-        }
-
-        h1 {
-            text-align: center;
-            color: #2c3e50;
-        }
-
-        .upload-area {
-            margin-top: 30px;
-            text-align: center;
-        }
-
-        input[type="file"] {
-            border: 2px dashed #007bff;
-            padding: 20px;
-            border-radius: 5px;
-            cursor: pointer;
-            display: block;
-            width: calc(100% - 44px);
-            margin-bottom: 20px;
-        }
-
-        input[type="file"]::file-selector-button {
-            background-color: #007bff;
-            color: white;
-            border: none;
-            padding: 10px 15px;
-            border-radius: 5px;
-            cursor: pointer;
-            transition: background-color 0.2s;
-        }
-
-        input[type="file"]::file-selector-button:hover {
-            background-color: #0056b3;
-        }
-
-        button {
-            background-color: #28a745;
-            color: white;
-            border: none;
-            padding: 12px 25px;
-            border-radius: 5px;
-            font-size: 16px;
-            cursor: pointer;
-            width: 100%;
-            transition: background-color 0.2s;
-        }
-
-        button:disabled {
-            background-color: #6c757d;
-            cursor: not-allowed;
-        }
-
-        button:hover:not(:disabled) {
-            background-color: #218838;
-        }
-
-        .progress-area {
-            margin-top: 30px;
-            display: none;
-        }
-
-        .progress-bar {
-            width: 100%;
-            background-color: #e9ecef;
-            border-radius: 5px;
-            overflow: hidden;
-        }
-
-        .progress-bar-inner {
-            height: 20px;
-            width: 0;
-            background-color: #007bff;
-            transition: width 0.4s ease;
-            text-align: center;
-            color: white;
-            line-height: 20px;
-            font-size: 12px;
-        }
-
-        #status {
-            margin-top: 10px;
-            text-align: center;
-            font-weight: 500;
-        }
-
-        #file-info {
-            margin-top: 10px;
-            font-size: 14px;
-            color: #666;
-            text-align: center;
-        }
-    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="description" content="Feishudrop - 现代化的P2P文件传输工具，支持大文件分片上传，实时传输进度监控">
+    <meta name="keywords" content="文件传输,P2P,上传,下载,文件分享">
+    <meta name="author" content="Feishudrop">
+    
+    <!-- PWA支持 -->
+    <meta name="theme-color" content="#667eea">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Feishudrop">
+    
+    <!-- 预加载字体 -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    
+    <title>Feishudrop - P2P文件传输</title>
+  <script type="module" crossorigin src="./assets/index-CeaAapz3.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-DOAq9FKt.css">
 </head>
 
 <body>
-    <div class="container">
-        <h1>FeishuDrop File Uploader</h1>
-        <div class="upload-area">
-            <input type="file" id="fileInput" />
-            <div id="file-info">No file selected</div>
-            <button id="uploadButton" disabled>Upload</button>
-        </div>
-        <div class="progress-area">
-            <div class="progress-bar">
-                <div class="progress-bar-inner" id="progressBar">0%</div>
-            </div>
-            <div id="status"></div>
-        </div>
-    </div>
-    <script src="https://cdn.jsdelivr.net/npm/spark-md5@3.0.2/spark-md5.min.js"></script>
-    <script src="upload.js"></script>
+    <div id="app"></div>
+
 </body>
 
 </html>

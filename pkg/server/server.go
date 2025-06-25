@@ -78,6 +78,11 @@ func (s *Server) Start() error {
 		api.GET("/tasks/:id/download", downloadFile)
 	}
 
+	router.Static("/assets", "./web/assets")
+
+	router.StaticFile("/", "./web/index.html")
+	router.StaticFile("/vite.svg", "./web/vite.svg")
+
 	// Any request that doesn't match an API route will be handled by the static file server.
 	// This is the correct way to serve a Single Page Application (SPA) with Gin.
 
