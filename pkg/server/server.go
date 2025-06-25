@@ -35,37 +35,42 @@ type Server struct {
 	UploadDir string
 }
 
-func NewServer(host string, port int, taskStore string, uploadDir string) *Server {
-	return &Server{
+func NewServer(host string, port int, taskStore string, uploadDir string) (s *Server, err error) {
+	s = &Server{
 		Host:      host,
 		Port:      port,
 		TaskStore: taskStore,
 		UploadDir: uploadDir,
 	}
-}
 
-// Start starts the file transfer server
-func (s *Server) Start() error {
 	if s.UploadDir != "" {
 		UploadDir = s.UploadDir
 	}
 
 	// Create upload directory
 	if err := os.MkdirAll(UploadDir, 0755); err != nil {
-		return fmt.Errorf("failed to create upload directory: %w", err)
+		return nil, fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
 	// 初始化 TransferManager
 	transferManager = types.NewTransferManager(s.TaskStore)
 
+	return
+}
+
+// Start starts the file transfer server
+func (s *Server) Start() error {
 	// Setup Fiber app
 	app := fiber.New()
 
 	// Enable CORS
 	app.Use(cors.New())
 
+	{
+		api := app.Group("/api")
+		s.RegisterAPIRoutes(api)
+	}
 	// API routes
-	RegisterAPIRoutes(app)
 
 	// 静态资源
 	app.Static("/assets", "./web/assets")
@@ -78,8 +83,7 @@ func (s *Server) Start() error {
 }
 
 // RegisterAPIRoutes 抽离 API 路由注册
-func RegisterAPIRoutes(app fiber.Router) {
-	api := app.Group("/api")
+func (s *Server) RegisterAPIRoutes(api fiber.Router) {
 	api.Post("/tasks", createTask)
 	api.Get("/tasks", getTasks)
 	api.Get("/tasks/:id", getTask)
