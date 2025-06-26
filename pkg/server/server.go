@@ -244,7 +244,7 @@ func uploadChunk(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create chunk file"})
 		return
 	}
-	defer chunkFile.Close()
+
 	// Copy chunk data
 	written, err := chunkFile.ReadFrom(file)
 	if err != nil {
@@ -259,6 +259,8 @@ func uploadChunk(c *gin.Context) {
 			return
 		}
 	}
+
+	_ = chunkFile.Close()
 
 	// Update task progress and check for completion atomically
 	task.Mu.Lock()
