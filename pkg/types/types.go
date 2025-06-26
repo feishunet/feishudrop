@@ -180,7 +180,11 @@ func (tm *TransferManager) UpdateTaskStatus(id string, status TransferStatus, up
 			// 自动清理分块目录（仅当 uploadDir 提供时）
 			if len(uploadDir) > 0 && uploadDir[0] != "" {
 				chunkDir := filepath.Join(uploadDir[0], id)
-				os.RemoveAll(chunkDir)
+				for _ = range 3 {
+					if err := os.RemoveAll(chunkDir); err == nil {
+						return
+					}
+				}
 			}
 		}
 		// This needs to be fixed as well to prevent deadlocks

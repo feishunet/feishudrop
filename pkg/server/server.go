@@ -245,7 +245,6 @@ func uploadChunk(c *gin.Context) {
 		return
 	}
 	defer chunkFile.Close()
-
 	// Copy chunk data
 	written, err := chunkFile.ReadFrom(file)
 	if err != nil {
@@ -297,11 +296,10 @@ func uploadChunk(c *gin.Context) {
 		if allUploadedCheck {
 			if err := mergeChunks(task); err != nil {
 				logrus.Errorf("Failed to merge chunks for task %s: %v", task.ID, err)
-				task.Mu.Lock()
-				task.Status = types.StatusFailed
-				task.EndTime = time.Now()
-				task.Mu.Unlock()
-				return
+				transferManager.UpdateTaskStatus(task.ID, types.StatusFailed, UploadDir)
+				c.JSON(http.StatusOK, gin.H{
+					"error": err.Error(),
+				})
 			}
 			logrus.Infof("File merged successfully for task %s", task.ID)
 			transferManager.UpdateTaskStatus(task.ID, types.StatusCompleted, UploadDir)
@@ -350,7 +348,6 @@ func mergeChunks(task *types.TransferTask) error {
 	if _, err := os.Stat(chunkDir); os.IsNotExist(err) {
 		return fmt.Errorf("chunk directory does not exist: %s", chunkDir)
 	}
-	var chunkPaths []string
 	totalSize := int64(0)
 	for i := range task.Chunks {
 		chunkPath := filepath.Join(chunkDir, fmt.Sprintf("chunk_%d", i))
@@ -365,7 +362,6 @@ func mergeChunks(task *types.TransferTask) error {
 		if _, err := finalFile.Write(chunkData); err != nil {
 			return err
 		}
-		chunkPaths = append(chunkPaths, chunkPath)
 	}
 	if err := finalFile.Sync(); err != nil {
 		return err
@@ -382,22 +378,21 @@ func mergeChunks(task *types.TransferTask) error {
 		if finalHash != task.FileHash {
 			logrus.Errorf("File hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 			os.Remove(finalPath)
-			cleanupChunks(chunkPaths, chunkDir)
+
 			return fmt.Errorf("file hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 		}
 	}
-	cleanupChunks(chunkPaths, chunkDir)
 	return nil
 }
 
 func cleanupChunks(chunkPaths []string, chunkDir string) {
-	for _, chunkPath := range chunkPaths {
-		if _, err := os.Stat(chunkPath); err == nil {
-			_ = os.Remove(chunkPath)
-		}
-	}
+	// for _, chunkPath := range chunkPaths {
+	// 	if _, err := os.Stat(chunkPath); err == nil {
+	// 		_ = os.Remove(chunkPath)
+	// 	}
+	// }
 	if _, err := os.Stat(chunkDir); err == nil {
-		_ = os.RemoveAll(chunkDir)
+		_ = os.Remove(chunkDir)
 	}
 }
 
