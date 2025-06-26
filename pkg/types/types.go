@@ -166,7 +166,13 @@ func (tm *TransferManager) RemoveTask(id string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 	delete(tm.tasks, id)
-	_ = tm.SaveTasks()
+	// Create a copy of tasks for saving without holding the lock
+	tasksToSave := make([]*TransferTask, 0, len(tm.tasks))
+	for _, t := range tm.tasks {
+		tasksToSave = append(tasksToSave, t)
+	}
+	// Save tasks asynchronously to avoid blocking
+	go saveTasksToFile(tasksToSave, tm.storePath)
 }
 
 // UpdateTaskStatus updates the status of a transfer task
