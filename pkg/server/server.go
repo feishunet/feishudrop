@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"crypto/md5"
@@ -27,6 +28,7 @@ var UploadDir = "./uploads"
 
 var (
 	transferManager *types.TransferManager
+	mergeMutex      sync.Mutex // 防止重复合并的锁
 )
 
 type Server struct {
@@ -113,17 +115,22 @@ func createTask(c *gin.Context) {
 
 	// Initialize chunks on the server side
 	numChunks := int((task.FileSize + ChunkSize - 1) / ChunkSize)
+	// 处理空文件的情况
+	if numChunks == 0 && task.FileSize == 0 {
+		numChunks = 1 // 空文件至少需要一个分块
+	}
 	task.Chunks = make([]types.Chunk, numChunks)
 	for i := 0; i < numChunks; i++ {
 		offset := int64(i) * ChunkSize
-		chunkSize := int64(ChunkSize)
-		if offset+chunkSize > task.FileSize {
-			chunkSize = task.FileSize - offset
+		chunkSize := ChunkSize
+		if offset+int64(chunkSize) > task.FileSize {
+			chunkSize = int(task.FileSize - offset)
 		}
+		// 修复：即使chunkSize为0，也要创建分块记录，确保索引连续性
 		task.Chunks[i] = types.Chunk{
 			Index:    i,
 			Offset:   offset,
-			Size:     chunkSize,
+			Size:     int64(chunkSize),
 			Uploaded: false,
 		}
 	}
@@ -246,45 +253,64 @@ func uploadChunk(c *gin.Context) {
 		return
 	}
 
-	// Update task progress
+	// 确保空块文件被正确创建和保存
+	if written == 0 {
+		if err := chunkFile.Sync(); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sync empty chunk"})
+			return
+		}
+	}
+
+	// Update task progress and check for completion atomically
 	task.Mu.Lock()
+	wasUploaded := task.Chunks[chunkIndex].Uploaded
 	task.Chunks[chunkIndex].Uploaded = true
 	task.Progress += written
-
-	// Calculate speed
+	if !wasUploaded {
+		logrus.Infof("Chunk %d uploaded for task %s", chunkIndex, id)
+	}
 	elapsed := time.Since(task.StartTime).Seconds()
 	if elapsed > 0 {
 		task.Speed = float64(task.Progress) / elapsed
 	}
-	task.Mu.Unlock()
-
-	// Check if all chunks are uploaded
 	allUploaded := true
-	task.Mu.RLock()
 	for _, chunk := range task.Chunks {
 		if !chunk.Uploaded {
 			allUploaded = false
 			break
 		}
 	}
-	task.Mu.RUnlock()
+	task.Mu.Unlock()
 
 	if allUploaded {
-		// Merge chunks into final file
-		if err := mergeChunks(task); err != nil {
-			transferManager.UpdateTaskStatus(id, types.StatusFailed, UploadDir)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to merge chunks"})
-			return
+		mergeMutex.Lock()
+		defer mergeMutex.Unlock()
+		task.Mu.RLock()
+		allUploadedCheck := true
+		for _, chunk := range task.Chunks {
+			if !chunk.Uploaded {
+				allUploadedCheck = false
+				break
+			}
 		}
-		transferManager.UpdateTaskStatus(id, types.StatusCompleted, UploadDir)
-	} else {
-		transferManager.UpdateTaskStatus(id, types.StatusUploading, UploadDir)
+		task.Mu.RUnlock()
+		if allUploadedCheck {
+			if err := mergeChunks(task); err != nil {
+				logrus.Errorf("Failed to merge chunks for task %s: %v", task.ID, err)
+				task.Mu.Lock()
+				task.Status = types.StatusFailed
+				task.EndTime = time.Now()
+				task.Mu.Unlock()
+				return
+			}
+			logrus.Infof("File merged successfully for task %s", task.ID)
+			transferManager.UpdateTaskStatus(task.ID, types.StatusCompleted, UploadDir)
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":      "Chunk uploaded successfully",
-		"written":      written,
-		"all_uploaded": allUploaded,
+		"message": "Chunk uploaded successfully",
+		"written": written,
 	})
 }
 
@@ -307,57 +333,72 @@ func getAvailableFileName(uploadDir, baseName string) (string, error) {
 
 // mergeChunks merges all chunks into the final file
 func mergeChunks(task *types.TransferTask) error {
-	// 先获取不冲突的文件名
 	actualName, err := getAvailableFileName(UploadDir, task.FileName)
 	if err != nil {
+		logrus.Errorf("Failed to get available filename: %v", err)
 		return err
 	}
 	finalPath := filepath.Join(UploadDir, actualName)
 	finalFile, err := os.Create(finalPath)
 	if err != nil {
+		logrus.Errorf("Failed to create final file: %v", err)
 		return err
 	}
 	defer finalFile.Close()
-	// 更新任务的 FileName 字段为实际保存的文件名
 	task.FileName = actualName
-
 	chunkDir := filepath.Join(UploadDir, task.ID)
+	if _, err := os.Stat(chunkDir); os.IsNotExist(err) {
+		return fmt.Errorf("chunk directory does not exist: %s", chunkDir)
+	}
+	var chunkPaths []string
+	totalSize := int64(0)
 	for i := range task.Chunks {
 		chunkPath := filepath.Join(chunkDir, fmt.Sprintf("chunk_%d", i))
+		if _, err := os.Stat(chunkPath); os.IsNotExist(err) {
+			return fmt.Errorf("chunk file does not exist: %s", chunkPath)
+		}
 		chunkData, err := os.ReadFile(chunkPath)
 		if err != nil {
 			return err
 		}
-
+		totalSize += int64(len(chunkData))
 		if _, err := finalFile.Write(chunkData); err != nil {
 			return err
 		}
-
-		// Clean up chunk file
-		os.Remove(chunkPath)
+		chunkPaths = append(chunkPaths, chunkPath)
 	}
-
-	// Clean up chunk directory
-	os.RemoveAll(chunkDir)
-
-	// 文件合并后，校验整体 hash
+	if err := finalFile.Sync(); err != nil {
+		return err
+	}
 	if task.FileHash != "" {
-		if err := finalFile.Sync(); err != nil {
+		if _, err := finalFile.Seek(0, 0); err != nil {
 			return err
 		}
-		finalFile.Seek(0, 0)
 		h := md5.New()
 		if _, err := io.Copy(h, finalFile); err != nil {
 			return err
 		}
 		finalHash := fmt.Sprintf("%x", h.Sum(nil))
 		if finalHash != task.FileHash {
+			logrus.Errorf("File hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 			os.Remove(finalPath)
+			cleanupChunks(chunkPaths, chunkDir)
 			return fmt.Errorf("file hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 		}
 	}
-
+	cleanupChunks(chunkPaths, chunkDir)
 	return nil
+}
+
+func cleanupChunks(chunkPaths []string, chunkDir string) {
+	for _, chunkPath := range chunkPaths {
+		if _, err := os.Stat(chunkPath); err == nil {
+			_ = os.Remove(chunkPath)
+		}
+	}
+	if _, err := os.Stat(chunkDir); err == nil {
+		_ = os.RemoveAll(chunkDir)
+	}
 }
 
 // downloadFile serves the completed file for download

@@ -4,3 +4,6 @@
 *.bin
 *.log
 uploads/
+server_tasks.json
+testdata/
+client_tasks.json
