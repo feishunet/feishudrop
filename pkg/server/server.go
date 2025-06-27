@@ -198,7 +198,7 @@ func getTask(c *gin.Context) {
 // deleteTask deletes a transfer task
 func deleteTask(c *gin.Context) {
 	id := c.Param("id")
-	task, exists := transferManager.GetTask(id)
+	_, exists := transferManager.GetTask(id)
 	if !exists {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
 		return
