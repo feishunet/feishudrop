@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,11 +44,6 @@ func (c *Client) LoadLocalTasks() {
 		if err == nil {
 			localTasks = tasks
 		}
-	} else {
-		tasks, err := LoadTasks(c.taskStorePath)
-		if err == nil {
-			localTasks = tasks
-		}
 	}
 }
 
@@ -58,9 +54,7 @@ func (c *Client) SaveLocalTasks() {
 		if err := c.rotator.SaveTasks(localTasks); err != nil {
 			logrus.Errorf("Failed to save tasks using rotator: %v", err)
 		}
-		return
 	}
-	_ = SaveTasks(localTasks, c.taskStorePath)
 }
 
 // SaveLocalTasksAsync 异步保存本地任务
@@ -180,6 +174,7 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 		Speed:     0,
 		StartTime: time.Now(),
 		FileHash:  fileHash,
+		ServerIP:  extractServerIP(serverAddr), // 记录服务器IP
 	}
 	// 分块信息
 	numChunks := int((fileSize + ChunkSize - 1) / ChunkSize)
@@ -619,4 +614,21 @@ func (c *Client) cleanupOldTasks() {
 	}
 
 	localTasks = newTasks
+}
+
+// extractServerIP 从服务器地址中提取IP地址
+func extractServerIP(serverAddr string) string {
+	// 移除协议前缀
+	if strings.HasPrefix(serverAddr, "http://") {
+		serverAddr = strings.TrimPrefix(serverAddr, "http://")
+	} else if strings.HasPrefix(serverAddr, "https://") {
+		serverAddr = strings.TrimPrefix(serverAddr, "https://")
+	}
+
+	// 提取IP和端口
+	if colonIndex := strings.Index(serverAddr, ":"); colonIndex != -1 {
+		return serverAddr[:colonIndex]
+	}
+
+	return serverAddr
 }

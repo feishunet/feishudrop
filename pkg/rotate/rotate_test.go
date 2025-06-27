@@ -1,6 +1,7 @@
 package rotate
 
 import (
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -29,11 +30,11 @@ func TestRotatorInterface(t *testing.T) {
 
 func testDefaultRotator(t *testing.T) {
 	// 创建默认轮转管理器
-	rotator := NewDefaultRotator("./test_default_tasks.json")
+	rotator := NewDefaultRotator("./testdata/test_default_tasks.json")
 	defer rotator.Close()
 
 	// 清理测试文件
-	os.Remove("./test_default_tasks.json")
+	os.Remove("./testdata/test_default_tasks.json")
 
 	// 测试基本功能
 	tasks := []*types.TransferTask{
@@ -70,6 +71,10 @@ func testDefaultRotator(t *testing.T) {
 
 func testRotatorImplementation(t *testing.T, config interface{}) {
 	// 创建轮转管理器
+	// 强制使用 testdata 目录
+	if cfg, ok := config.(*LumberjackRotateConfig); ok {
+		cfg.FilePath = "./testdata/test_lumberjack_tasks.json"
+	}
 	rotator, err := NewRotator(config)
 	if err != nil {
 		t.Fatalf("Failed to create rotator: %v", err)
@@ -185,12 +190,11 @@ func cleanupTestFiles(t *testing.T, config interface{}) {
 	// 根据配置类型清理测试文件
 	switch cfg := config.(type) {
 	case *LumberjackRotateConfig:
-		// 清理lumberjack测试文件
-		os.Remove(cfg.FilePath)
-		dir := "./"
+		os.Remove("./testdata/test_lumberjack_tasks.json")
+		dir := "./testdata/"
 		baseName := "test_lumberjack_tasks"
 		for i := 1; i <= cfg.MaxBackups; i++ {
-			backupFile := dir + baseName + "." + string(rune(i+'0')) + ".json"
+			backupFile := dir + baseName + "." + fmt.Sprintf("%d", i) + ".json"
 			os.Remove(backupFile)
 			if cfg.Compress {
 				os.Remove(backupFile + ".gz")

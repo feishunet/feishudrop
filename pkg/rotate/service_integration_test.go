@@ -15,7 +15,7 @@ func TestServiceIntegration(t *testing.T) {
 
 	// 1. 创建轮转管理器并保存一些任务
 	t.Run("SaveAndLoadTasks", func(t *testing.T) {
-		testFile := "./test_service_tasks.json"
+		testFile := "./testdata/test_service_tasks.json"
 		defer os.Remove(testFile)
 
 		// 创建轮转管理器
@@ -103,12 +103,17 @@ func TestServiceIntegration(t *testing.T) {
 
 	// 2. 测试TransferManager集成
 	t.Run("TransferManagerIntegration", func(t *testing.T) {
-		testFile := "./test_transfer_manager_tasks.json"
+		testFile := "./testdata/test_transfer_manager_tasks.json"
 		defer os.Remove(testFile)
 
 		// 创建带有轮转功能的TransferManager
 		tm := NewTransferManagerWithDefaultRotate(testFile)
 		defer tm.Close()
+
+		// 显式加载任务
+		if err := tm.LoadTasks(); err != nil {
+			t.Fatalf("Failed to load tasks: %v", err)
+		}
 
 		// 添加任务
 		task1 := &types.TransferTask{
@@ -145,6 +150,11 @@ func TestServiceIntegration(t *testing.T) {
 		tm2 := NewTransferManagerWithDefaultRotate(testFile)
 		defer tm2.Close()
 
+		// 显式加载任务
+		if err := tm2.LoadTasks(); err != nil {
+			t.Fatalf("Failed to load tasks: %v", err)
+		}
+
 		// 验证任务能够从文件加载
 		if loadedTask, exists := tm2.GetTask("tm-task-1"); !exists {
 			t.Error("Task not found after loading from file")
@@ -155,13 +165,12 @@ func TestServiceIntegration(t *testing.T) {
 
 	// 3. 测试轮转功能
 	t.Run("RotationFunctionality", func(t *testing.T) {
-		testFile := "./test_rotation_tasks.json"
+		testFile := "./testdata/test_rotation_tasks.json"
 		defer func() {
 			os.Remove(testFile)
-			// 清理可能的备份文件
 			for i := 1; i <= 5; i++ {
-				os.Remove(fmt.Sprintf("%s.%d.json", testFile, i))
-				os.Remove(fmt.Sprintf("%s.%d.json.gz", testFile, i))
+				os.Remove(fmt.Sprintf("./testdata/test_rotation_tasks.%d.json", i))
+				os.Remove(fmt.Sprintf("./testdata/test_rotation_tasks.%d.json.gz", i))
 			}
 		}()
 
@@ -224,12 +233,11 @@ func TestServiceIntegration(t *testing.T) {
 func TestBackupFileLoading(t *testing.T) {
 	// 测试从备份文件加载任务的功能
 
-	testFile := "./test_backup_tasks.json"
+	testFile := "./testdata/test_backup_tasks.json"
 	defer func() {
 		os.Remove(testFile)
-		// 清理备份文件
 		for i := 1; i <= 3; i++ {
-			os.Remove(fmt.Sprintf("%s.%d.json", testFile, i))
+			os.Remove(fmt.Sprintf("./testdata/test_backup_tasks.%d.json", i))
 		}
 	}()
 
@@ -277,12 +285,11 @@ func TestBackupFileLoading(t *testing.T) {
 		},
 	}
 
-	// 保存到备份文件
 	backupData1, _ := json.MarshalIndent(backupTasks1, "", "  ")
 	backupData2, _ := json.MarshalIndent(backupTasks2, "", "  ")
 
-	os.WriteFile(testFile+".1.json", backupData1, 0644)
-	os.WriteFile(testFile+".2.json", backupData2, 0644)
+	os.WriteFile("./testdata/test_backup_tasks.1.json", backupData1, 0644)
+	os.WriteFile("./testdata/test_backup_tasks.2.json", backupData2, 0644)
 
 	// 保存当前文件
 	currentTasks := []*types.TransferTask{

@@ -1,7 +1,6 @@
 package types
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -35,6 +34,8 @@ type TransferTask struct {
 	Error     string         `json:"error,omitempty"`
 	Chunks    []Chunk        `json:"chunks"`
 	FileHash  string         `json:"file_hash"`
+	ClientIP  string         `json:"client_ip,omitempty"` // 客户端IP地址
+	ServerIP  string         `json:"server_ip,omitempty"` // 服务器IP地址
 	Mu        sync.RWMutex   `json:"-"`
 }
 
@@ -67,9 +68,6 @@ func NewTransferManager(storePath string) *TransferManager {
 		tasks:     make(map[string]*TransferTask),
 		storePath: storePath,
 	}
-	if storePath != "" {
-		_ = tm.LoadTasks()
-	}
 	return tm
 }
 
@@ -91,28 +89,12 @@ func (tm *TransferManager) SaveTasks() error {
 		return tm.storage.SaveTasks(tasks)
 	}
 
-	// 如果没有存储实现，使用原有的保存逻辑
-	if tm.storePath == "" {
-		return nil
-	}
-	tm.mu.RLock()
-	defer tm.mu.RUnlock()
-	f, err := os.Create(tm.storePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	tasks := make([]*TransferTask, 0, len(tm.tasks))
-	for _, t := range tm.tasks {
-		tasks = append(tasks, t)
-	}
-	return json.NewEncoder(f).Encode(tasks)
+	return nil
 }
 
 // LoadTasks loads all tasks from the storePath
 func (tm *TransferManager) LoadTasks() error {
 	if tm.storage != nil {
-		// 使用存储实现加载任务
 		tasks, err := tm.storage.LoadTasks()
 		if err != nil {
 			return err
@@ -127,28 +109,6 @@ func (tm *TransferManager) LoadTasks() error {
 		return nil
 	}
 
-	// 如果没有存储实现，使用原有的加载逻辑
-	if tm.storePath == "" {
-		return nil
-	}
-	f, err := os.Open(tm.storePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	defer f.Close()
-	var tasks []*TransferTask
-	if err := json.NewDecoder(f).Decode(&tasks); err != nil {
-		return err
-	}
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	tm.tasks = make(map[string]*TransferTask)
-	for _, t := range tasks {
-		tm.tasks[t.ID] = t
-	}
 	return nil
 }
 
@@ -171,25 +131,9 @@ func (tm *TransferManager) AddTask(task *TransferTask) {
 // This function is designed to be called without holding the TransferManager's lock.
 func saveTasksToFile(tasks []*TransferTask, storePath string, storage TaskStorage) {
 	if storage != nil {
-		// 使用存储实现保存
 		if err := storage.SaveTasks(tasks); err != nil {
 			logrus.Errorf("Failed to save tasks using storage: %v", err)
 		}
-		return
-	}
-
-	// 原有的保存逻辑
-	if storePath == "" {
-		return
-	}
-	f, err := os.Create(storePath)
-	if err != nil {
-		logrus.Errorf("Failed to create task store file: %v", err)
-		return
-	}
-	defer f.Close()
-	if err := json.NewEncoder(f).Encode(tasks); err != nil {
-		logrus.Errorf("Failed to save tasks to file: %v", err)
 	}
 }
 

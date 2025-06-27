@@ -16,6 +16,8 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 
+	"net"
+
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
@@ -62,6 +64,14 @@ func (s *Server) Start() error {
 	// 初始化 TransferManager，使用新的轮转功能
 	transferManager = rotate.NewTransferManagerWithDefaultRotate(s.TaskStore)
 	defer transferManager.Close()
+
+	// 从文件中加载已有的任务记录
+	if err := transferManager.LoadTasks(); err != nil {
+		logrus.Warnf("Failed to load existing tasks: %v", err)
+	} else {
+		tasks := transferManager.GetAllTasks()
+		logrus.Infof("Loaded %d existing tasks from %s", len(tasks), s.TaskStore)
+	}
 
 	// Setup Gin router
 	router := gin.Default()
@@ -115,6 +125,12 @@ func createTask(c *gin.Context) {
 	task.Progress = 0
 	task.Speed = 0
 
+	// 记录客户端IP地址
+	task.ClientIP = getClientIP(c)
+	// 记录服务器IP地址
+	task.ServerIP = getServerIP()
+	logrus.Infof("Task %s created by client IP: %s, server IP: %s", task.ID, task.ClientIP, task.ServerIP)
+
 	// Initialize chunks on the server side
 	numChunks := int((task.FileSize + ChunkSize - 1) / ChunkSize)
 	// 处理空文件的情况
@@ -144,6 +160,20 @@ func createTask(c *gin.Context) {
 		"message": "Task created successfully",
 		"task_id": task.ID,
 	})
+}
+
+// getServerIP 获取本机IP地址
+func getServerIP() string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, addr := range addrs {
+		if ipnet, ok := addr.(*net.IPNet); ok && !ipnet.IP.IsLoopback() && ipnet.IP.To4() != nil {
+			return ipnet.IP.String()
+		}
+	}
+	return ""
 }
 
 // getTasks returns all transfer tasks
@@ -429,4 +459,30 @@ func downloadFile(c *gin.Context) {
 
 	filePath := filepath.Join(UploadDir, task.FileName)
 	c.File(filePath)
+}
+
+// getClientIP 获取客户端IP地址
+func getClientIP(c *gin.Context) string {
+	// 尝试从各种头部获取真实IP
+	// 优先检查X-Real-IP（Nginx代理）
+	if ip := c.GetHeader("X-Real-IP"); ip != "" {
+		return ip
+	}
+
+	// 检查X-Forwarded-For（代理链）
+	if ip := c.GetHeader("X-Forwarded-For"); ip != "" {
+		// X-Forwarded-For可能包含多个IP，取第一个
+		if commaIndex := strings.Index(ip, ","); commaIndex != -1 {
+			return strings.TrimSpace(ip[:commaIndex])
+		}
+		return strings.TrimSpace(ip)
+	}
+
+	// 检查X-Forwarded（标准代理头部）
+	if ip := c.GetHeader("X-Forwarded"); ip != "" {
+		return ip
+	}
+
+	// 最后使用RemoteAddr
+	return c.ClientIP()
 }
