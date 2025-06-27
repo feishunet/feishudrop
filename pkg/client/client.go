@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"feishudrop/pkg/rotate"
 	"feishudrop/pkg/types"
 
 	"github.com/sirupsen/logrus"
@@ -27,24 +28,38 @@ const (
 type Client struct {
 	httpClient    *http.Client
 	taskStorePath string
+	rotator       rotate.Rotator // 使用新的轮转接口
 }
 
-// ClientManager 用于管理本地任务列表
-var localTasks []*types.TransferTask
-
-var storeMu sync.Mutex
+var (
+	localTasks []*types.TransferTask
+	storeMu    sync.Mutex
+)
 
 // LoadLocalTasks 加载本地任务
 func (c *Client) LoadLocalTasks() {
-	tasks, err := LoadTasks(c.taskStorePath)
-	if err == nil {
-		localTasks = tasks
+	if c.rotator != nil {
+		tasks, err := c.rotator.LoadTasks()
+		if err == nil {
+			localTasks = tasks
+		}
+	} else {
+		tasks, err := LoadTasks(c.taskStorePath)
+		if err == nil {
+			localTasks = tasks
+		}
 	}
 }
 
 // SaveLocalTasks 保存本地任务
 func (c *Client) SaveLocalTasks() {
 	logrus.Infof("Saving %d local tasks to %s", len(localTasks), c.taskStorePath)
+	if c.rotator != nil {
+		if err := c.rotator.SaveTasks(localTasks); err != nil {
+			logrus.Errorf("Failed to save tasks using rotator: %v", err)
+		}
+		return
+	}
 	_ = SaveTasks(localTasks, c.taskStorePath)
 }
 
@@ -55,17 +70,72 @@ func (c *Client) SaveLocalTasksAsync() {
 
 // NewClient creates a new file transfer client
 func NewClient(taskStorePath string) *Client {
-	return &Client{
+	client := &Client{
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
 		taskStorePath: taskStorePath,
 	}
+
+	// 初始化轮转管理器
+	if taskStorePath != "" {
+		client.rotator = rotate.NewDefaultRotator(taskStorePath)
+	}
+
+	return client
+}
+
+// NewClientWithRotate creates a new file transfer client with custom rotation settings
+func NewClientWithRotate(taskStorePath string, maxSize, maxBackups, maxAge int, compress bool) *Client {
+	client := &Client{
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
+		taskStorePath: taskStorePath,
+	}
+
+	// 初始化自定义轮转管理器
+	if taskStorePath != "" {
+		config := &rotate.LumberjackRotateConfig{
+			FilePath:      taskStorePath,
+			MaxSize:       maxSize,
+			MaxBackups:    maxBackups,
+			MaxAge:        maxAge,
+			Compress:      compress,
+			RetentionDays: 90, // 保留90天的记录
+		}
+		client.rotator = rotate.NewLumberjackRotateManager(config)
+	}
+
+	return client
 }
 
 // Start starts the file transfer client
 func Start(serverAddr, filePath, taskStorePath string) error {
 	client := NewClient(taskStorePath)
+	defer func() {
+		if client.rotator != nil {
+			client.rotator.Close()
+		}
+	}()
+
+	client.LoadLocalTasks()
+	defer func() {
+		client.SaveLocalTasks() // 最后再保存一次，确保数据不丢失
+	}()
+	err := client.UploadFile(serverAddr, filePath)
+	return err
+}
+
+// StartWithRotate starts the file transfer client with custom rotation settings
+func StartWithRotate(serverAddr, filePath, taskStorePath string, maxSize, maxBackups, maxAge int, compress bool) error {
+	client := NewClientWithRotate(taskStorePath, maxSize, maxBackups, maxAge, compress)
+	defer func() {
+		if client.rotator != nil {
+			client.rotator.Close()
+		}
+	}()
+
 	client.LoadLocalTasks()
 	defer func() {
 		client.SaveLocalTasks() // 最后再保存一次，确保数据不丢失

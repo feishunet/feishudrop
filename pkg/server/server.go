@@ -1,6 +1,7 @@
 package server
 
 import (
+	"feishudrop/pkg/rotate"
 	"feishudrop/pkg/types"
 	"fmt"
 	"io"
@@ -58,8 +59,9 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
-	// 初始化 TransferManager
-	transferManager = types.NewTransferManager(s.TaskStore)
+	// 初始化 TransferManager，使用新的轮转功能
+	transferManager = rotate.NewTransferManagerWithDefaultRotate(s.TaskStore)
+	defer transferManager.Close()
 
 	// Setup Gin router
 	router := gin.Default()

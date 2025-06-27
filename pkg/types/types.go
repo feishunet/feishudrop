@@ -46,11 +46,19 @@ type Chunk struct {
 	Uploaded bool  `json:"uploaded"`
 }
 
+// TaskStorage 定义任务存储接口
+type TaskStorage interface {
+	LoadTasks() ([]*TransferTask, error)
+	SaveTasks(tasks []*TransferTask) error
+	Close() error
+}
+
 // TransferManager manages all transfer tasks
 type TransferManager struct {
 	tasks     map[string]*TransferTask
 	mu        sync.RWMutex
 	storePath string
+	storage   TaskStorage // 使用接口类型
 }
 
 // NewTransferManager creates a new transfer manager with optional store path
@@ -65,8 +73,25 @@ func NewTransferManager(storePath string) *TransferManager {
 	return tm
 }
 
+// SetStorage sets the storage implementation for the transfer manager
+func (tm *TransferManager) SetStorage(storage TaskStorage) {
+	tm.storage = storage
+}
+
 // SaveTasks saves all tasks to the storePath as JSON
 func (tm *TransferManager) SaveTasks() error {
+	if tm.storage != nil {
+		tm.mu.RLock()
+		tasks := make([]*TransferTask, 0, len(tm.tasks))
+		for _, t := range tm.tasks {
+			tasks = append(tasks, t)
+		}
+		tm.mu.RUnlock()
+
+		return tm.storage.SaveTasks(tasks)
+	}
+
+	// 如果没有存储实现，使用原有的保存逻辑
 	if tm.storePath == "" {
 		return nil
 	}
@@ -86,6 +111,23 @@ func (tm *TransferManager) SaveTasks() error {
 
 // LoadTasks loads all tasks from the storePath
 func (tm *TransferManager) LoadTasks() error {
+	if tm.storage != nil {
+		// 使用存储实现加载任务
+		tasks, err := tm.storage.LoadTasks()
+		if err != nil {
+			return err
+		}
+
+		tm.mu.Lock()
+		defer tm.mu.Unlock()
+		tm.tasks = make(map[string]*TransferTask)
+		for _, t := range tasks {
+			tm.tasks[t.ID] = t
+		}
+		return nil
+	}
+
+	// 如果没有存储实现，使用原有的加载逻辑
 	if tm.storePath == "" {
 		return nil
 	}
@@ -122,12 +164,21 @@ func (tm *TransferManager) AddTask(task *TransferTask) {
 	for _, t := range tm.tasks {
 		tasksToSave = append(tasksToSave, t)
 	}
-	go saveTasksToFile(tasksToSave, tm.storePath) // Run in a goroutine to not block the request
+	go saveTasksToFile(tasksToSave, tm.storePath, tm.storage) // Run in a goroutine to not block the request
 }
 
 // saveTasksToFile saves a slice of tasks to a file.
 // This function is designed to be called without holding the TransferManager's lock.
-func saveTasksToFile(tasks []*TransferTask, storePath string) {
+func saveTasksToFile(tasks []*TransferTask, storePath string, storage TaskStorage) {
+	if storage != nil {
+		// 使用存储实现保存
+		if err := storage.SaveTasks(tasks); err != nil {
+			logrus.Errorf("Failed to save tasks using storage: %v", err)
+		}
+		return
+	}
+
+	// 原有的保存逻辑
 	if storePath == "" {
 		return
 	}
@@ -172,7 +223,7 @@ func (tm *TransferManager) RemoveTask(id string) {
 		tasksToSave = append(tasksToSave, t)
 	}
 	// Save tasks asynchronously to avoid blocking
-	go saveTasksToFile(tasksToSave, tm.storePath)
+	go saveTasksToFile(tasksToSave, tm.storePath, tm.storage)
 }
 
 // UpdateTaskStatus updates the status of a transfer task
@@ -198,7 +249,7 @@ func (tm *TransferManager) UpdateTaskStatus(id string, status TransferStatus, up
 		for _, t := range tm.tasks {
 			tasksToSave = append(tasksToSave, t)
 		}
-		go saveTasksToFile(tasksToSave, tm.storePath)
+		go saveTasksToFile(tasksToSave, tm.storePath, tm.storage)
 	}
 }
 
@@ -214,6 +265,14 @@ func (tm *TransferManager) UpdateTaskProgress(id string, progress int64, speed f
 		for _, t := range tm.tasks {
 			tasksToSave = append(tasksToSave, t)
 		}
-		go saveTasksToFile(tasksToSave, tm.storePath)
+		go saveTasksToFile(tasksToSave, tm.storePath, tm.storage)
 	}
+}
+
+// Close closes the transfer manager and its storage
+func (tm *TransferManager) Close() error {
+	if tm.storage != nil {
+		return tm.storage.Close()
+	}
+	return nil
 }
