@@ -205,12 +205,12 @@ func deleteTask(c *gin.Context) {
 	}
 
 	// Delete the completed file if it exists
-	filePath := filepath.Join(UploadDir, task.FileName)
-	if _, err := os.Stat(filePath); err == nil {
-		if err := os.Remove(filePath); err != nil {
-			logrus.Errorf("Failed to delete file %s: %v", filePath, err)
-		}
-	}
+	// filePath := filepath.Join(UploadDir, task.FileName)
+	// if _, err := os.Stat(filePath); err == nil {
+	// 	if err := os.Remove(filePath); err != nil {
+	// 		logrus.Errorf("Failed to delete file %s: %v", filePath, err)
+	// 	}
+	// }
 
 	// Delete the chunk directory if it exists
 	chunkDir := filepath.Join(UploadDir, id)
