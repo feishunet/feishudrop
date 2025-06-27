@@ -293,6 +293,9 @@ func uploadChunk(c *gin.Context) {
 	}
 	task.Mu.Unlock()
 
+	// 保存任务进度更新
+	transferManager.UpdateTaskProgress(task.ID, task.Progress, task.Speed)
+
 	if allUploaded {
 		mergeMutex.Lock()
 		defer mergeMutex.Unlock()

@@ -188,13 +188,17 @@ func (tm *TransferManager) UpdateTaskStatus(id string, status TransferStatus, up
 				chunkDir := filepath.Join(uploadDir[0], id)
 				for _ = range 3 {
 					if err := os.RemoveAll(chunkDir); err == nil {
-						return
+						break // 删除成功就跳出循环，但继续执行保存逻辑
 					}
 				}
 			}
 		}
-		// This needs to be fixed as well to prevent deadlocks
-		// tm.SaveTasks()
+		// 异步保存任务状态到文件，避免死锁
+		tasksToSave := make([]*TransferTask, 0, len(tm.tasks))
+		for _, t := range tm.tasks {
+			tasksToSave = append(tasksToSave, t)
+		}
+		go saveTasksToFile(tasksToSave, tm.storePath)
 	}
 }
 
@@ -205,7 +209,11 @@ func (tm *TransferManager) UpdateTaskProgress(id string, progress int64, speed f
 		defer task.Mu.Unlock()
 		task.Progress = progress
 		task.Speed = speed
-		// This needs to be fixed as well to prevent deadlocks
-		// tm.SaveTasks()
+		// 异步保存任务进度到文件，避免死锁
+		tasksToSave := make([]*TransferTask, 0, len(tm.tasks))
+		for _, t := range tm.tasks {
+			tasksToSave = append(tasksToSave, t)
+		}
+		go saveTasksToFile(tasksToSave, tm.storePath)
 	}
 }
