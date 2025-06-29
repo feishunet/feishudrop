@@ -1,4 +1,4 @@
-module feishudrop
+module gitlab.feishuwg.com/feishu/feishudrop
 
 go 1.24
 
