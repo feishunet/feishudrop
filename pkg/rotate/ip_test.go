@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 )
 
 func TestIPRecording(t *testing.T) {
