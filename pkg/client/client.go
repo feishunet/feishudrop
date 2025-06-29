@@ -15,8 +15,8 @@ import (
 	"sync"
 	"time"
 
-	"feishudrop/pkg/rotate"
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/rotate"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 
 	"github.com/sirupsen/logrus"
 )
