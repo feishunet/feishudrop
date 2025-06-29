@@ -1,8 +1,8 @@
 package feishudrop
 
 import (
-	"feishudrop/pkg/client"
-	"feishudrop/pkg/server"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/client"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/server"
 )
 
 type Manager struct {
