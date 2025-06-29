@@ -1,8 +1,8 @@
 package server
 
 import (
-	"feishudrop/pkg/rotate"
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/rotate"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 	"fmt"
 	"io"
 	"net/http"
