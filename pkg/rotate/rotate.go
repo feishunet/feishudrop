@@ -1,7 +1,7 @@
 package rotate
 
 import (
-	"feishudrop/pkg/types"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 	"fmt"
 )
 
