@@ -1,11 +1,10 @@
 package server
 
 import (
+	"fmt"
 	"gitlab.feishuwg.com/feishu/feishudrop/pkg/rotate"
 	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
-	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,10 +15,10 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/cors"
 	"net"
 
-	"github.com/gin-contrib/cors"
-	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 )
 
@@ -41,24 +40,21 @@ type Server struct {
 	UploadDir string
 }
 
-func NewServer(host string, port int, taskStore string, uploadDir string) *Server {
-	return &Server{
+func NewServer(host string, port int, taskStore string, uploadDir string) (s *Server, err error) {
+	s = &Server{
 		Host:      host,
 		Port:      port,
 		TaskStore: taskStore,
 		UploadDir: uploadDir,
 	}
-}
 
-// Start starts the file transfer server
-func (s *Server) Start() error {
 	if s.UploadDir != "" {
 		UploadDir = s.UploadDir
 	}
 
 	// Create upload directory
 	if err := os.MkdirAll(UploadDir, 0755); err != nil {
-		return fmt.Errorf("failed to create upload directory: %w", err)
+		return nil, fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
 	// 初始化 TransferManager，使用新的轮转功能
@@ -73,44 +69,50 @@ func (s *Server) Start() error {
 		logrus.Infof("Loaded %d existing tasks from %s", len(tasks), s.TaskStore)
 	}
 
-	// Setup Gin router
-	router := gin.Default()
+	return
+}
+
+// Start starts the file transfer server
+func (s *Server) Start() error {
+	// Setup Fiber app
+	app := fiber.New()
 
 	// Enable CORS
-	router.Use(cors.Default())
+	app.Use(cors.New())
 
-	// API routes
-	api := router.Group("/api")
 	{
-		api.POST("/tasks", createTask)
-		api.GET("/tasks", getTasks)
-		api.GET("/tasks/:id", getTask)
-		api.DELETE("/tasks/:id", deleteTask)
-		api.POST("/tasks/:id/cancel", cancelTask)
-		api.GET("/tasks/:id/chunks", getChunks)
-		api.POST("/tasks/:id/chunks/:chunkIndex", uploadChunk)
-		api.GET("/tasks/:id/download", downloadFile)
+		api := app.Group("/api")
+		s.RegisterAPIRoutes(api)
 	}
+	// API routes
 
-	router.Static("/assets", "./web/assets")
-
-	router.StaticFile("/", "./web/index.html")
-	router.StaticFile("/vite.svg", "./web/vite.svg")
-
-	// Any request that doesn't match an API route will be handled by the static file server.
-	// This is the correct way to serve a Single Page Application (SPA) with Gin.
+	// 静态资源
+	app.Static("/assets", "./web/assets")
+	app.Static("/vite.svg", "./web/vite.svg")
+	app.Static("/", "./web/index.html")
 
 	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
 	logrus.Infof("Starting server on %s", addr)
-	return router.Run(addr)
+	return app.Listen(addr)
+}
+
+// RegisterAPIRoutes 抽离 API 路由注册
+func (s *Server) RegisterAPIRoutes(api fiber.Router) {
+	api.Post("/tasks", createTask)
+	api.Get("/tasks", getTasks)
+	api.Get("/tasks/:id", getTask)
+	api.Delete("/tasks/:id", deleteTask)
+	api.Post("/tasks/:id/cancel", cancelTask)
+	api.Get("/tasks/:id/chunks", getChunks)
+	api.Post("/tasks/:id/chunks/:chunkIndex", uploadChunk)
+	api.Get("/tasks/:id/download", downloadFile)
 }
 
 // createTask creates a new transfer task
-func createTask(c *gin.Context) {
+func createTask(c *fiber.Ctx) error {
 	var task types.TransferTask
-	if err := c.ShouldBindJSON(&task); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
-		return
+	if err := c.BodyParser(&task); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
 	}
 
 	// If client does not provide an ID, generate one on the server.
@@ -156,7 +158,7 @@ func createTask(c *gin.Context) {
 	// Add task to manager
 	transferManager.AddTask(&task)
 
-	c.JSON(http.StatusOK, gin.H{
+	return c.JSON(fiber.Map{
 		"message": "Task created successfully",
 		"task_id": task.ID,
 	})
@@ -177,31 +179,27 @@ func getServerIP() string {
 }
 
 // getTasks returns all transfer tasks
-func getTasks(c *gin.Context) {
+func getTasks(c *fiber.Ctx) error {
 	tasks := transferManager.GetAllTasks()
-	c.JSON(http.StatusOK, gin.H{
-		"tasks": tasks,
-	})
+	return c.JSON(fiber.Map{"tasks": tasks})
 }
 
 // getTask returns a specific transfer task
-func getTask(c *gin.Context) {
-	id := c.Param("id")
+func getTask(c *fiber.Ctx) error {
+	id := c.Params("id")
 	task, exists := transferManager.GetTask(id)
 	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
-		return
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
-	c.JSON(http.StatusOK, task)
+	return c.JSON(task)
 }
 
 // deleteTask deletes a transfer task
-func deleteTask(c *gin.Context) {
-	id := c.Param("id")
+func deleteTask(c *fiber.Ctx) error {
+	id := c.Params("id")
 	_, exists := transferManager.GetTask(id)
 	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
-		return
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
 
 	// Delete the completed file if it exists
@@ -221,84 +219,71 @@ func deleteTask(c *gin.Context) {
 	}
 
 	transferManager.RemoveTask(id)
-	c.JSON(http.StatusOK, gin.H{"message": "Task deleted"})
+	return c.JSON(fiber.Map{"message": "Task deleted"})
 }
 
 // cancelTask cancels a transfer task
-func cancelTask(c *gin.Context) {
-	id := c.Param("id")
+func cancelTask(c *fiber.Ctx) error {
+	id := c.Params("id")
 	transferManager.UpdateTaskStatus(id, types.StatusCancelled, UploadDir)
 	// 删除分块目录（已由 UpdateTaskStatus 自动处理）
-	c.JSON(http.StatusOK, gin.H{"message": "Task cancelled and chunks deleted"})
+	return c.JSON(fiber.Map{"message": "Task cancelled and chunks deleted"})
 }
 
 // getChunks returns the chunks for a transfer task
-func getChunks(c *gin.Context) {
-	id := c.Param("id")
+func getChunks(c *fiber.Ctx) error {
+	id := c.Params("id")
 	task, exists := transferManager.GetTask(id)
 	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
-		return
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
-	c.JSON(http.StatusOK, gin.H{"chunks": task.Chunks})
+	return c.JSON(fiber.Map{"chunks": task.Chunks})
 }
 
 // uploadChunk handles chunk upload
-func uploadChunk(c *gin.Context) {
-	id := c.Param("id")
-	chunkIndexStr := c.Param("chunkIndex")
-
+func uploadChunk(c *fiber.Ctx) error {
+	id := c.Params("id")
+	chunkIndexStr := c.Params("chunkIndex")
 	task, exists := transferManager.GetTask(id)
 	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
-		return
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
-
 	chunkIndex, err := strconv.Atoi(chunkIndexStr)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid chunk index"})
-		return
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid chunk index"})
 	}
-
 	if chunkIndex >= len(task.Chunks) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Chunk index out of range"})
-		return
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Chunk index out of range"})
 	}
-
-	// Get the uploaded file
-	file, _, err := c.Request.FormFile("chunk")
+	fileHeader, err := c.FormFile("chunk")
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No chunk file provided"})
-		return
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "No chunk file provided"})
+	}
+	file, err := fileHeader.Open()
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to open chunk file"})
 	}
 	defer file.Close()
-
-	// Create temporary chunk file
 	chunkDir := filepath.Join(UploadDir, id)
 	if err := os.MkdirAll(chunkDir, 0755); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create chunk directory"})
-		return
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create chunk directory"})
 	}
-
 	chunkPath := filepath.Join(chunkDir, fmt.Sprintf("chunk_%d", chunkIndex))
 	chunkFile, err := os.Create(chunkPath)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create chunk file"})
-		return
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create chunk file"})
 	}
 
 	// Copy chunk data
 	written, err := chunkFile.ReadFrom(file)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to write chunk"})
-		return
+		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to write chunk"})
 	}
 
 	// 确保空块文件被正确创建和保存
 	if written == 0 {
 		if err := chunkFile.Sync(); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to sync empty chunk"})
-			return
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to sync empty chunk"})
 		}
 	}
 
@@ -344,16 +329,13 @@ func uploadChunk(c *gin.Context) {
 			if err := mergeChunks(task); err != nil {
 				logrus.Errorf("Failed to merge chunks for task %s: %v", task.ID, err)
 				transferManager.UpdateTaskStatus(task.ID, types.StatusFailed, UploadDir)
-				c.JSON(http.StatusOK, gin.H{
-					"error": err.Error(),
-				})
+				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to merge chunks"})
 			}
 			logrus.Infof("File merged successfully for task %s", task.ID)
 			transferManager.UpdateTaskStatus(task.ID, types.StatusCompleted, UploadDir)
 		}
 	}
-
-	c.JSON(http.StatusOK, gin.H{
+	return c.JSON(fiber.Map{
 		"message": "Chunk uploaded successfully",
 		"written": written,
 	})
@@ -444,33 +426,29 @@ func cleanupChunks(chunkPaths []string, chunkDir string) {
 }
 
 // downloadFile serves the completed file for download
-func downloadFile(c *gin.Context) {
-	id := c.Param("id")
+func downloadFile(c *fiber.Ctx) error {
+	id := c.Params("id")
 	task, exists := transferManager.GetTask(id)
 	if !exists {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Task not found"})
-		return
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
-
 	if task.Status != types.StatusCompleted {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "File not ready for download"})
-		return
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "File not ready for download"})
 	}
-
 	filePath := filepath.Join(UploadDir, task.FileName)
-	c.File(filePath)
+	return c.SendFile(filePath)
 }
 
 // getClientIP 获取客户端IP地址
-func getClientIP(c *gin.Context) string {
+func getClientIP(c *fiber.Ctx) string {
 	// 尝试从各种头部获取真实IP
 	// 优先检查X-Real-IP（Nginx代理）
-	if ip := c.GetHeader("X-Real-IP"); ip != "" {
+	if ip := c.GetRespHeader("X-Real-IP"); ip != "" {
 		return ip
 	}
 
 	// 检查X-Forwarded-For（代理链）
-	if ip := c.GetHeader("X-Forwarded-For"); ip != "" {
+	if ip := c.GetRespHeader("X-Forwarded-For"); ip != "" {
 		// X-Forwarded-For可能包含多个IP，取第一个
 		if commaIndex := strings.Index(ip, ","); commaIndex != -1 {
 			return strings.TrimSpace(ip[:commaIndex])
@@ -479,10 +457,10 @@ func getClientIP(c *gin.Context) string {
 	}
 
 	// 检查X-Forwarded（标准代理头部）
-	if ip := c.GetHeader("X-Forwarded"); ip != "" {
+	if ip := c.GetRespHeader("X-Forwarded"); ip != "" {
 		return ip
 	}
 
 	// 最后使用RemoteAddr
-	return c.ClientIP()
+	return c.IP()
 }

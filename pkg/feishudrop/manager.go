@@ -22,8 +22,12 @@ type ManagerConfig struct {
 
 // NewManager 创建统一管理器
 func NewManager(cfg ManagerConfig) *Manager {
+	s, err := server.NewServer(cfg.ServerHost, cfg.ServerPort, cfg.ServerTaskStorePath, cfg.ServerUploadDir)
+	if err != nil {
+		panic(err)
+	}
 	return &Manager{
 		Client: client.NewClient(cfg.ClientTaskStorePath),
-		Server: server.NewServer(cfg.ServerHost, cfg.ServerPort, cfg.ServerTaskStorePath, cfg.ServerUploadDir),
+		Server: s,
 	}
 }

@@ -17,7 +17,10 @@ var serverCmd = &cobra.Command{
 	Use:   "server",
 	Short: "Start the file transfer server",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		s := server.NewServer(serverHost, serverPort, serverTaskStore, serverUploadDir)
+		s, err := server.NewServer(serverHost, serverPort, serverTaskStore, serverUploadDir)
+		if err != nil {
+			return err
+		}
 		return s.Start()
 	},
 }
