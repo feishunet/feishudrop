@@ -27,3 +27,6 @@ func StartServer(serverHost string, serverPort int, serverTaskStore string, serv
 func UploadFile(clientTaskStore string, clientServerAddr string, clientFile string) error {
 	return client.NewClient(clientTaskStore).UploadFile(clientServerAddr, clientFile)
 }
+
+// main 函数是macos中必须的，否则会报错
+func main() {}
