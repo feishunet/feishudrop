@@ -2,8 +2,6 @@ package server
 
 import (
 	"fmt"
-	"gitlab.feishuwg.com/feishu/feishudrop/pkg/rotate"
-	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,12 +10,16 @@ import (
 	"sync"
 	"time"
 
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/rotate"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/types"
+
 	"crypto/md5"
 	"encoding/hex"
 
+	"net"
+
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/cors"
-	"net"
 
 	"github.com/sirupsen/logrus"
 )
@@ -34,10 +36,11 @@ var (
 )
 
 type Server struct {
-	Host      string
-	Port      int
-	TaskStore string
-	UploadDir string
+	Host          string
+	Port          int
+	TaskStore     string
+	UploadDir     string
+	deleteManager *DeleteManager // 新增：定时清理超时任务
 }
 
 func NewServer(host string, port int, taskStore string, uploadDir string) (s *Server, err error) {
@@ -69,6 +72,9 @@ func NewServer(host string, port int, taskStore string, uploadDir string) (s *Se
 		logrus.Infof("Loaded %d existing tasks from %s", len(tasks), s.TaskStore)
 	}
 
+	// 初始化 deleteManager，1小时超时，10分钟检查一次
+	s.deleteManager = NewDeleteManager(transferManager, UploadDir, time.Hour, 10*time.Minute)
+
 	return
 }
 
@@ -90,6 +96,11 @@ func (s *Server) Start() error {
 	app.Static("/assets", "./web/assets")
 	app.Static("/vite.svg", "./web/vite.svg")
 	app.Static("/", "./web/index.html")
+
+	// 启动 deleteManager
+	if s.deleteManager != nil {
+		s.deleteManager.Start()
+	}
 
 	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
 	logrus.Infof("Starting server on %s", addr)
@@ -126,6 +137,8 @@ func createTask(c *fiber.Ctx) error {
 	task.Status = types.StatusPending
 	task.Progress = 0
 	task.Speed = 0
+	// 初始化活跃时间，防止新任务被误删
+	task.LastActiveTime = time.Now()
 
 	// 记录客户端IP地址
 	task.ClientIP = getClientIP(c)
@@ -191,6 +204,10 @@ func getTask(c *fiber.Ctx) error {
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
+	// 刷新活跃时间
+	task.Mu.Lock()
+	task.LastActiveTime = time.Now()
+	task.Mu.Unlock()
 	return c.JSON(task)
 }
 
@@ -237,6 +254,10 @@ func getChunks(c *fiber.Ctx) error {
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
+	// 刷新活跃时间
+	task.Mu.Lock()
+	task.LastActiveTime = time.Now()
+	task.Mu.Unlock()
 	return c.JSON(fiber.Map{"chunks": task.Chunks})
 }
 
@@ -294,6 +315,8 @@ func uploadChunk(c *fiber.Ctx) error {
 	wasUploaded := task.Chunks[chunkIndex].Uploaded
 	task.Chunks[chunkIndex].Uploaded = true
 	task.Progress += written
+	// 刷新活跃时间
+	task.LastActiveTime = time.Now()
 	if !wasUploaded {
 		logrus.Infof("Chunk %d uploaded for task %s", chunkIndex, id)
 	}
@@ -463,4 +486,14 @@ func getClientIP(c *fiber.Ctx) string {
 
 	// 最后使用RemoteAddr
 	return c.IP()
+}
+
+// 新增：优雅关闭 Server 资源
+func (s *Server) Close() {
+	if s.deleteManager != nil {
+		s.deleteManager.Stop()
+	}
+	if transferManager != nil {
+		transferManager.Close()
+	}
 }

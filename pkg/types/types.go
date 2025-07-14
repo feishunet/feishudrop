@@ -23,20 +23,21 @@ const (
 
 // TransferTask represents a file transfer task
 type TransferTask struct {
-	ID        string         `json:"id"`
-	FileName  string         `json:"file_name"`
-	FileSize  int64          `json:"file_size"`
-	Status    TransferStatus `json:"status"`
-	Progress  int64          `json:"progress"`
-	Speed     float64        `json:"speed"` // bytes per second
-	StartTime time.Time      `json:"start_time"`
-	EndTime   time.Time      `json:"end_time,omitempty"`
-	Error     string         `json:"error,omitempty"`
-	Chunks    []Chunk        `json:"chunks"`
-	FileHash  string         `json:"file_hash"`
-	ClientIP  string         `json:"client_ip,omitempty"` // 客户端IP地址
-	ServerIP  string         `json:"server_ip,omitempty"` // 服务器IP地址
-	Mu        sync.RWMutex   `json:"-"`
+	ID             string         `json:"id"`
+	FileName       string         `json:"file_name"`
+	FileSize       int64          `json:"file_size"`
+	Status         TransferStatus `json:"status"`
+	Progress       int64          `json:"progress"`
+	Speed          float64        `json:"speed"` // bytes per second
+	StartTime      time.Time      `json:"start_time"`
+	EndTime        time.Time      `json:"end_time,omitempty"`
+	Error          string         `json:"error,omitempty"`
+	Chunks         []Chunk        `json:"chunks"`
+	FileHash       string         `json:"file_hash"`
+	ClientIP       string         `json:"client_ip,omitempty"` // 客户端IP地址
+	ServerIP       string         `json:"server_ip,omitempty"` // 服务器IP地址
+	Mu             sync.RWMutex   `json:"-"`
+	LastActiveTime time.Time      `json:"last_active_time"`
 }
 
 // Chunk represents a file chunk
