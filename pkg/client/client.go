@@ -140,6 +140,12 @@ func StartWithRotate(serverAddr, filePath, taskStorePath string, maxSize, maxBac
 
 // UploadFile uploads a file to the server
 func (c *Client) UploadFile(serverAddr, filePath string) error {
+	relativePath := filepath.Base(filePath)
+	return c.UploadFileWithRelativePath(serverAddr, filePath, relativePath)
+}
+
+// UploadFileWithRelativePath uploads a file to the server with a given relative path
+func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath string) error {
 	// Check if file exists
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
@@ -157,7 +163,7 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 	}
 
 	// Create transfer task
-	taskID, err := c.createTransferTask(serverAddr, fileName, fileSize, fileHash)
+	taskID, err := c.createTransferTask(serverAddr, fileName, fileSize, fileHash, relativePath)
 	if err != nil {
 		return fmt.Errorf("failed to create transfer task: %w", err)
 	}
@@ -166,15 +172,16 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 
 	// 新建本地任务
 	task := &types.TransferTask{
-		ID:        taskID,
-		FileName:  fileName,
-		FileSize:  fileSize,
-		Status:    types.StatusUploading,
-		Progress:  0,
-		Speed:     0,
-		StartTime: time.Now(),
-		FileHash:  fileHash,
-		ServerIP:  extractServerIP(serverAddr), // 记录服务器IP
+		ID:           taskID,
+		FileName:     fileName,
+		FileSize:     fileSize,
+		Status:       types.StatusUploading,
+		Progress:     0,
+		Speed:        0,
+		StartTime:    time.Now(),
+		FileHash:     fileHash,
+		ServerIP:     extractServerIP(serverAddr), // 记录服务器IP
+		RelativePath: relativePath,                // 新增
 	}
 	// 分块信息
 	numChunks := int((fileSize + ChunkSize - 1) / ChunkSize)
@@ -243,6 +250,23 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 	c.cleanupOldTasks()
 
 	return nil
+}
+
+// UploadDirectory 递归上传目录下所有文件，保留相对路径
+func (c *Client) UploadDirectory(serverAddr, dirPath string) error {
+	return filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return nil // 跳过目录
+		}
+		relPath, err := filepath.Rel(dirPath, path)
+		if err != nil {
+			return err
+		}
+		return c.UploadFileWithRelativePath(serverAddr, path, relPath)
+	})
 }
 
 // chunkUploadWorker 是一个并发上传分块的工作协程
@@ -331,7 +355,7 @@ func calcFileMD5(filePath string) (string, error) {
 }
 
 // createTransferTask creates a new transfer task on the server
-func (c *Client) createTransferTask(serverAddr, fileName string, fileSize int64, fileHash string) (string, error) {
+func (c *Client) createTransferTask(serverAddr, fileName string, fileSize int64, fileHash string, relativePath string) (string, error) {
 	// Generate task ID based on file name and size
 	hash := md5.Sum([]byte(fmt.Sprintf("%s_%d_%d", fileName, fileSize, time.Now().Unix())))
 	taskID := hex.EncodeToString(hash[:])
@@ -360,15 +384,16 @@ func (c *Client) createTransferTask(serverAddr, fileName string, fileSize int64,
 
 	// Create task
 	task := &types.TransferTask{
-		ID:        taskID,
-		FileName:  fileName,
-		FileSize:  fileSize,
-		Status:    types.StatusPending,
-		Progress:  0,
-		Speed:     0,
-		StartTime: time.Now(),
-		Chunks:    chunks,
-		FileHash:  fileHash,
+		ID:           taskID,
+		FileName:     fileName,
+		FileSize:     fileSize,
+		Status:       types.StatusPending,
+		Progress:     0,
+		Speed:        0,
+		StartTime:    time.Now(),
+		Chunks:       chunks,
+		FileHash:     fileHash,
+		RelativePath: relativePath, // 新增
 	}
 
 	// Send task to server

@@ -383,19 +383,31 @@ func getAvailableFileName(uploadDir, baseName string) (string, error) {
 
 // mergeChunks merges all chunks into the final file
 func mergeChunks(task *types.TransferTask) error {
-	actualName, err := getAvailableFileName(UploadDir, task.FileName)
-	if err != nil {
-		logrus.Errorf("Failed to get available filename: %v", err)
-		return err
+	var finalPath string
+	if task.RelativePath != "" {
+		// 目录结构与客户端保持一致，直接还原到 uploads/relativePath
+		finalPath = filepath.Join(UploadDir, task.RelativePath)
+		if err := os.MkdirAll(filepath.Dir(finalPath), 0755); err != nil {
+			logrus.Errorf("Failed to create directory for %s: %v", finalPath, err)
+			return err
+		}
+	} else {
+		actualName, err := getAvailableFileName(UploadDir, task.FileName)
+		if err != nil {
+			logrus.Errorf("Failed to get available filename: %v", err)
+			return err
+		}
+		finalPath = filepath.Join(UploadDir, actualName)
+		task.FileName = actualName
 	}
-	finalPath := filepath.Join(UploadDir, actualName)
+
 	finalFile, err := os.Create(finalPath)
 	if err != nil {
 		logrus.Errorf("Failed to create final file: %v", err)
 		return err
 	}
 	defer finalFile.Close()
-	task.FileName = actualName
+
 	chunkDir := filepath.Join(UploadDir, task.ID)
 	if _, err := os.Stat(chunkDir); os.IsNotExist(err) {
 		return fmt.Errorf("chunk directory does not exist: %s", chunkDir)
@@ -430,7 +442,6 @@ func mergeChunks(task *types.TransferTask) error {
 		if finalHash != task.FileHash {
 			logrus.Errorf("File hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 			os.Remove(finalPath)
-
 			return fmt.Errorf("file hash mismatch after merge: want %s, got %s", task.FileHash, finalHash)
 		}
 	}

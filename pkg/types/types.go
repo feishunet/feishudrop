@@ -38,6 +38,7 @@ type TransferTask struct {
 	ServerIP       string         `json:"server_ip,omitempty"` // 服务器IP地址
 	Mu             sync.RWMutex   `json:"-"`
 	LastActiveTime time.Time      `json:"last_active_time"`
+	RelativePath   string         `json:"relative_path,omitempty"` // 新增：相对路径
 }
 
 // Chunk represents a file chunk

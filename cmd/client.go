@@ -3,6 +3,8 @@ package cmd
 import (
 	"gitlab.feishuwg.com/feishu/feishudrop/pkg/client"
 
+	"os"
+
 	"github.com/spf13/cobra"
 )
 
@@ -17,6 +19,13 @@ var clientCmd = &cobra.Command{
 	Short: "Start the file transfer client",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		c := client.NewClient(clientTaskStore)
+		fileInfo, err := os.Stat(clientFile)
+		if err != nil {
+			return err
+		}
+		if fileInfo.IsDir() {
+			return c.UploadDirectory(clientServerAddr, clientFile)
+		}
 		return c.UploadFile(clientServerAddr, clientFile)
 	},
 }
