@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -25,17 +26,292 @@ const (
 	ChunkSize = 1024 * 1024 // 1MB chunks
 )
 
+// SpeedRecord 速度记录用于滑动窗口计算
+type SpeedRecord struct {
+	Timestamp time.Time
+	Bytes     int64
+}
+
+// ProgressInfo 进度信息结构体
+type ProgressInfo struct {
+	TaskID           string        `json:"task_id"`
+	FileName         string        `json:"file_name"`
+	FileSize         int64         `json:"file_size"`
+	Progress         int64         `json:"progress"`
+	Percentage       float64       `json:"percentage"`
+	Speed            float64       `json:"speed"`             // bytes per second (instantaneous)
+	AverageSpeed     float64       `json:"average_speed"`     // bytes per second (overall average)
+	ETA              time.Duration `json:"eta"`               // estimated time arrival
+	ChunksTotal      int           `json:"chunks_total"`
+	ChunksUploaded   int           `json:"chunks_uploaded"`
+	ElapsedTime      time.Duration `json:"elapsed_time"`
+	SpeedHistory     []float64     `json:"speed_history"`     // last 10 speed measurements
+	RemainingTime    time.Duration `json:"remaining_time"`    // remaining time based on current speed
+}
+
+// ProgressCallback 进度回调函数类型
+type ProgressCallback func(info ProgressInfo)
+
+// TaskFilter 任务过滤器
+type TaskFilter struct {
+	Status    *types.TransferStatus `json:"status,omitempty"`    // 按状态过滤
+	ServerIP  string                `json:"server_ip,omitempty"` // 按服务器IP过滤
+	StartTime *time.Time            `json:"start_time,omitempty"` // 开始时间过滤（之后）
+	EndTime   *time.Time            `json:"end_time,omitempty"`   // 结束时间过滤（之前）
+	FileName  string                `json:"file_name,omitempty"`  // 按文件名过滤（模糊匹配）
+}
+
+// TaskSortBy 任务排序方式
+type TaskSortBy string
+
+const (
+	SortByStartTime TaskSortBy = "start_time" // 按开始时间排序
+	SortByEndTime   TaskSortBy = "end_time"   // 按结束时间排序
+	SortByFileSize  TaskSortBy = "file_size"  // 按文件大小排序
+	SortByFileName  TaskSortBy = "file_name"  // 按文件名排序
+	SortByProgress  TaskSortBy = "progress"   // 按进度排序
+	SortByStatus    TaskSortBy = "status"     // 按状态排序
+)
+
+// TaskSortOrder 排序顺序
+type TaskSortOrder string
+
+const (
+	SortAsc  TaskSortOrder = "asc"  // 升序
+	SortDesc TaskSortOrder = "desc" // 降序
+)
+
+// TaskListOptions 获取任务列表的选项
+type TaskListOptions struct {
+	Filter    *TaskFilter   `json:"filter,omitempty"`     // 过滤条件
+	SortBy    TaskSortBy    `json:"sort_by,omitempty"`    // 排序字段
+	SortOrder TaskSortOrder `json:"sort_order,omitempty"` // 排序顺序
+	Limit     int           `json:"limit,omitempty"`      // 限制返回数量
+	Offset    int           `json:"offset,omitempty"`     // 偏移量
+}
+
 // Client represents a file transfer client
 type Client struct {
-	httpClient    *http.Client
-	taskStorePath string
-	rotator       rotate.Rotator // 使用新的轮转接口
+	httpClient       *http.Client
+	taskStorePath    string
+	rotator          rotate.Rotator
+	progressCallback ProgressCallback // 进度回调
+	progressMu       sync.RWMutex     // 保护进度回调的读写锁
+	speedRecords     map[string][]SpeedRecord // 每个任务的速度记录
+	speedMu          sync.RWMutex             // 保护速度记录的读写锁
 }
 
 var (
 	localTasks []*types.TransferTask
 	storeMu    sync.Mutex
 )
+
+// SetProgressCallback 设置进度回调函数
+func (c *Client) SetProgressCallback(callback ProgressCallback) {
+	c.progressMu.Lock()
+	defer c.progressMu.Unlock()
+	c.progressCallback = callback
+}
+
+// getProgressCallback 安全获取进度回调函数
+func (c *Client) getProgressCallback() ProgressCallback {
+	c.progressMu.RLock()
+	defer c.progressMu.RUnlock()
+	return c.progressCallback
+}
+
+// addSpeedRecord 添加速度记录
+func (c *Client) addSpeedRecord(taskID string, progress int64) {
+	c.speedMu.Lock()
+	defer c.speedMu.Unlock()
+	
+	now := time.Now()
+	record := SpeedRecord{
+		Timestamp: now,
+		Bytes:     progress,
+	}
+	
+	records := c.speedRecords[taskID]
+	records = append(records, record)
+	
+	// 保持最近30秒的记录用于速度计算
+	cutoff := now.Add(-30 * time.Second)
+	var filtered []SpeedRecord
+	for _, r := range records {
+		if r.Timestamp.After(cutoff) {
+			filtered = append(filtered, r)
+		}
+	}
+	
+	c.speedRecords[taskID] = filtered
+}
+
+// calculateInstantaneousSpeed 计算瞬时速度（基于最近几个数据点）
+func (c *Client) calculateInstantaneousSpeed(taskID string) float64 {
+	c.speedMu.RLock()
+	defer c.speedMu.RUnlock()
+	
+	records := c.speedRecords[taskID]
+	if len(records) < 2 {
+		return 0
+	}
+	
+	// 使用最近5秒的数据计算瞬时速度
+	now := time.Now()
+	cutoff := now.Add(-5 * time.Second)
+	
+	var validRecords []SpeedRecord
+	for _, r := range records {
+		if r.Timestamp.After(cutoff) {
+			validRecords = append(validRecords, r)
+		}
+	}
+	
+	if len(validRecords) < 2 {
+		// 如果5秒内记录不足，使用最近2个记录
+		if len(records) >= 2 {
+			start := records[len(records)-2]
+			end := records[len(records)-1]
+			duration := end.Timestamp.Sub(start.Timestamp).Seconds()
+			if duration > 0 {
+				return float64(end.Bytes-start.Bytes) / duration
+			}
+		}
+		return 0
+	}
+	
+	// 使用线性回归计算速度趋势
+	first := validRecords[0]
+	last := validRecords[len(validRecords)-1]
+	duration := last.Timestamp.Sub(first.Timestamp).Seconds()
+	
+	if duration > 0 {
+		return float64(last.Bytes-first.Bytes) / duration
+	}
+	
+	return 0
+}
+
+// calculateAverageSpeed 计算平均速度
+func (c *Client) calculateAverageSpeed(taskID string, startTime time.Time, currentProgress int64) float64 {
+	elapsed := time.Since(startTime).Seconds()
+	if elapsed > 0 && currentProgress > 0 {
+		return float64(currentProgress) / elapsed
+	}
+	return 0
+}
+
+// getSpeedHistory 获取速度历史（最近10次测量）
+func (c *Client) getSpeedHistory(taskID string) []float64 {
+	c.speedMu.RLock()
+	defer c.speedMu.RUnlock()
+	
+	records := c.speedRecords[taskID]
+	if len(records) < 2 {
+		return []float64{}
+	}
+	
+	var history []float64
+	maxHistory := 10
+	
+	// 每3个记录计算一次速度，避免过于频繁
+	step := len(records) / maxHistory
+	if step < 3 {
+		step = 3
+	}
+	
+	for i := step; i < len(records); i += step {
+		if len(history) >= maxHistory {
+			break
+		}
+		
+		start := records[i-step]
+		end := records[i]
+		duration := end.Timestamp.Sub(start.Timestamp).Seconds()
+		
+		if duration > 0 {
+			speed := float64(end.Bytes-start.Bytes) / duration
+			history = append(history, speed)
+		}
+	}
+	
+	return history
+}
+
+// cleanupSpeedRecords 清理指定任务的速度记录
+func (c *Client) cleanupSpeedRecords(taskID string) {
+	c.speedMu.Lock()
+	defer c.speedMu.Unlock()
+	delete(c.speedRecords, taskID)
+}
+
+// reportProgress 报告进度信息
+func (c *Client) reportProgress(task *types.TransferTask, startTime time.Time) {
+	callback := c.getProgressCallback()
+	if callback == nil {
+		return
+	}
+
+	// 添加速度记录
+	c.addSpeedRecord(task.ID, task.Progress)
+
+	// 计算已上传的分块数量
+	chunksUploaded := 0
+	for _, chunk := range task.Chunks {
+		if chunk.Uploaded {
+			chunksUploaded++
+		}
+	}
+
+	// 计算百分比
+	var percentage float64
+	if task.FileSize > 0 {
+		percentage = float64(task.Progress) / float64(task.FileSize) * 100
+	}
+
+	// 计算传输速度
+	elapsed := time.Since(startTime)
+	instantSpeed := c.calculateInstantaneousSpeed(task.ID)
+	averageSpeed := c.calculateAverageSpeed(task.ID, startTime, task.Progress)
+	speedHistory := c.getSpeedHistory(task.ID)
+	
+	// 计算预计剩余时间 - 使用瞬时速度优先，平均速度作为备选
+	var eta, remainingTime time.Duration
+	if task.Progress > 0 && task.FileSize > task.Progress {
+		remaining := task.FileSize - task.Progress
+		
+		// 优先使用瞬时速度
+		if instantSpeed > 0 {
+			remainingTime = time.Duration(float64(remaining)/instantSpeed) * time.Second
+		} else if averageSpeed > 0 {
+			remainingTime = time.Duration(float64(remaining)/averageSpeed) * time.Second
+		}
+		
+		// ETA 使用平均速度计算（更稳定）
+		if averageSpeed > 0 {
+			eta = time.Duration(float64(remaining)/averageSpeed) * time.Second
+		}
+	}
+
+	info := ProgressInfo{
+		TaskID:           task.ID,
+		FileName:         task.FileName,
+		FileSize:         task.FileSize,
+		Progress:         task.Progress,
+		Percentage:       percentage,
+		Speed:            instantSpeed,
+		AverageSpeed:     averageSpeed,
+		ETA:              eta,
+		ChunksTotal:      len(task.Chunks),
+		ChunksUploaded:   chunksUploaded,
+		ElapsedTime:      elapsed,
+		SpeedHistory:     speedHistory,
+		RemainingTime:    remainingTime,
+	}
+
+	// 异步调用回调函数，避免阻塞上传过程
+	go callback(info)
+}
 
 // LoadLocalTasks 加载本地任务
 func (c *Client) LoadLocalTasks() {
@@ -69,6 +345,7 @@ func NewClient(taskStorePath string) *Client {
 			Timeout: 30 * time.Second,
 		},
 		taskStorePath: taskStorePath,
+		speedRecords:  make(map[string][]SpeedRecord),
 	}
 
 	// 初始化轮转管理器
@@ -86,6 +363,7 @@ func NewClientWithRotate(taskStorePath string, maxSize, maxBackups, maxAge int, 
 			Timeout: 30 * time.Second,
 		},
 		taskStorePath: taskStorePath,
+		speedRecords:  make(map[string][]SpeedRecord),
 	}
 
 	// 初始化自定义轮转管理器
@@ -183,6 +461,10 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 		ServerIP:     extractServerIP(serverAddr), // 记录服务器IP
 		RelativePath: relativePath,                // 新增
 	}
+	
+	// 记录开始时间用于进度追踪
+	startTime := time.Now()
+	
 	// 分块信息
 	numChunks := int((fileSize + ChunkSize - 1) / ChunkSize)
 	// 处理空文件的情况
@@ -207,6 +489,9 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 	task.Chunks = chunks
 	localTasks = append(localTasks, task)
 
+	// 初始进度报告
+	c.reportProgress(task, startTime)
+
 	// 使用协程并发上传分块
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
@@ -214,7 +499,7 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
-		go c.chunkUploadWorker(serverAddr, task, &wg, jobs, fileMTime, filePath)
+		go c.chunkUploadWorker(serverAddr, task, &wg, jobs, fileMTime, filePath, startTime)
 	}
 
 	for i := 0; i < numChunks; i++ {
@@ -243,6 +528,12 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 		logrus.Errorf("Some chunks failed to upload")
 	}
 
+	// 最终进度报告
+	c.reportProgress(task, startTime)
+
+	// 清理速度记录
+	c.cleanupSpeedRecords(task.ID)
+
 	// 保存任务记录
 	c.SaveLocalTasks()
 
@@ -270,7 +561,7 @@ func (c *Client) UploadDirectory(serverAddr, dirPath string) error {
 }
 
 // chunkUploadWorker 是一个并发上传分块的工作协程
-func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, wg *sync.WaitGroup, jobs <-chan int, fileMTime time.Time, filePath string) {
+func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, wg *sync.WaitGroup, jobs <-chan int, fileMTime time.Time, filePath string, startTime time.Time) {
 	defer wg.Done()
 
 	file, err := os.Open(filePath)
@@ -310,6 +601,9 @@ func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, 
 			storeMu.Lock()
 			task.Chunks[chunkIndex].Uploaded = true
 			storeMu.Unlock()
+			
+			// 报告进度
+			c.reportProgress(task, startTime)
 			continue
 		}
 
@@ -336,6 +630,10 @@ func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, 
 		task.Chunks[chunkIndex].Uploaded = true
 		task.Progress += int64(chunkSize)
 		storeMu.Unlock()
+		
+		// 每次成功上传分块后报告进度
+		c.reportProgress(task, startTime)
+		
 		logrus.Infof("Chunk %d uploaded for task %s", chunkIndex, task.ID)
 	}
 }
@@ -599,6 +897,12 @@ func (c *Client) ResumeUpload(serverAddr string, task *types.TransferTask) error
 	}
 	defer file.Close()
 
+	// 记录开始时间用于进度追踪
+	startTime := time.Now()
+	
+	// 初始进度报告
+	c.reportProgress(task, startTime)
+
 	numChunks := len(task.Chunks)
 	for i := 0; i < numChunks; i++ {
 		// 检查本地状态
@@ -614,13 +918,24 @@ func (c *Client) ResumeUpload(serverAddr string, task *types.TransferTask) error
 		logrus.Infof("Resuming upload chunk %d/%d (offset: %d, size: %d)", i+1, numChunks, offset, chunkSize)
 		if err := c.uploadChunk(serverAddr, task.ID, i, file, offset, chunkSize); err != nil {
 			task.Status = types.StatusFailed
+			c.reportProgress(task, startTime) // 报告错误状态
 			return fmt.Errorf("failed to upload chunk %d: %w", i, err)
 		}
 		// 标记分块已上传
 		task.Chunks[i].Uploaded = true
 		task.Progress += int64(chunkSize)
+		
+		// 每次成功上传分块后报告进度
+		c.reportProgress(task, startTime)
 	}
 	task.Status = types.StatusCompleted
+	
+	// 最终进度报告
+	c.reportProgress(task, startTime)
+	
+	// 清理速度记录
+	c.cleanupSpeedRecords(task.ID)
+	
 	logrus.Infof("Task %s upload completed!", task.ID)
 	return nil
 }
@@ -656,4 +971,236 @@ func extractServerIP(serverAddr string) string {
 	}
 
 	return serverAddr
+}
+
+// GetLocalTasks 获取本地任务列表
+func (c *Client) GetLocalTasks(options *TaskListOptions) []*types.TransferTask {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	
+	// 复制任务列表避免并发问题
+	tasks := make([]*types.TransferTask, len(localTasks))
+	copy(tasks, localTasks)
+	
+	// 应用过滤器
+	if options != nil && options.Filter != nil {
+		tasks = c.filterTasks(tasks, options.Filter)
+	}
+	
+	// 应用排序
+	if options != nil && options.SortBy != "" {
+		c.sortTasks(tasks, options.SortBy, options.SortOrder)
+	}
+	
+	// 应用分页
+	if options != nil && (options.Limit > 0 || options.Offset > 0) {
+		tasks = c.paginateTasks(tasks, options.Offset, options.Limit)
+	}
+	
+	return tasks
+}
+
+// GetLocalTasksCount 获取本地任务总数量
+func (c *Client) GetLocalTasksCount(filter *TaskFilter) int {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	
+	if filter == nil {
+		return len(localTasks)
+	}
+	
+	tasks := make([]*types.TransferTask, len(localTasks))
+	copy(tasks, localTasks)
+	filtered := c.filterTasks(tasks, filter)
+	return len(filtered)
+}
+
+// GetLocalTaskByID 根据ID获取本地任务
+func (c *Client) GetLocalTaskByID(taskID string) *types.TransferTask {
+	storeMu.Lock()
+	defer storeMu.Unlock()
+	
+	for _, task := range localTasks {
+		if task.ID == taskID {
+			// 返回任务的副本，避免外部修改
+			taskCopy := *task
+			return &taskCopy
+		}
+	}
+	return nil
+}
+
+// GetTasksWithServerSync 获取本地和服务器任务的合并列表
+func (c *Client) GetTasksWithServerSync(serverAddr string, options *TaskListOptions) ([]*types.TransferTask, error) {
+	// 获取本地任务
+	localTasks := c.GetLocalTasks(options)
+	
+	// 获取服务器任务
+	serverTasks, err := c.GetTasks(serverAddr)
+	if err != nil {
+		// 如果服务器连接失败，只返回本地任务
+		logrus.Warnf("Failed to get server tasks: %v, returning local tasks only", err)
+		return localTasks, nil
+	}
+	
+	// 合并任务列表，避免重复
+	taskMap := make(map[string]*types.TransferTask)
+	
+	// 先添加本地任务
+	for _, task := range localTasks {
+		taskMap[task.ID] = task
+	}
+	
+	// 添加服务器任务，优先使用服务器的状态
+	for _, task := range serverTasks {
+		if existing, exists := taskMap[task.ID]; exists {
+			// 如果本地任务存在，合并信息
+			merged := c.mergeTaskInfo(existing, task)
+			taskMap[task.ID] = merged
+		} else {
+			taskMap[task.ID] = task
+		}
+	}
+	
+	// 转换为切片
+	result := make([]*types.TransferTask, 0, len(taskMap))
+	for _, task := range taskMap {
+		result = append(result, task)
+	}
+	
+	// 重新应用排序和分页
+	if options != nil && options.SortBy != "" {
+		c.sortTasks(result, options.SortBy, options.SortOrder)
+	}
+	
+	if options != nil && (options.Limit > 0 || options.Offset > 0) {
+		result = c.paginateTasks(result, options.Offset, options.Limit)
+	}
+	
+	return result, nil
+}
+
+// filterTasks 过滤任务列表
+func (c *Client) filterTasks(tasks []*types.TransferTask, filter *TaskFilter) []*types.TransferTask {
+	if filter == nil {
+		return tasks
+	}
+	
+	var filtered []*types.TransferTask
+	for _, task := range tasks {
+		if c.matchesFilter(task, filter) {
+			filtered = append(filtered, task)
+		}
+	}
+	return filtered
+}
+
+// matchesFilter 检查任务是否匹配过滤条件
+func (c *Client) matchesFilter(task *types.TransferTask, filter *TaskFilter) bool {
+	// 状态过滤
+	if filter.Status != nil && task.Status != *filter.Status {
+		return false
+	}
+	
+	// 服务器IP过滤
+	if filter.ServerIP != "" && task.ServerIP != filter.ServerIP {
+		return false
+	}
+	
+	// 开始时间过滤（任务开始时间在指定时间之后）
+	if filter.StartTime != nil && task.StartTime.Before(*filter.StartTime) {
+		return false
+	}
+	
+	// 结束时间过滤（任务开始时间在指定时间之前）
+	if filter.EndTime != nil && task.StartTime.After(*filter.EndTime) {
+		return false
+	}
+	
+	// 文件名过滤（模糊匹配）
+	if filter.FileName != "" && !strings.Contains(strings.ToLower(task.FileName), strings.ToLower(filter.FileName)) {
+		return false
+	}
+	
+	return true
+}
+
+// sortTasks 对任务列表进行排序
+func (c *Client) sortTasks(tasks []*types.TransferTask, sortBy TaskSortBy, order TaskSortOrder) {
+	if sortBy == "" {
+		sortBy = SortByStartTime // 默认按开始时间排序
+	}
+	if order == "" {
+		order = SortDesc // 默认降序
+	}
+	
+	sort.Slice(tasks, func(i, j int) bool {
+		var less bool
+		switch sortBy {
+		case SortByStartTime:
+			less = tasks[i].StartTime.Before(tasks[j].StartTime)
+		case SortByEndTime:
+			less = tasks[i].EndTime.Before(tasks[j].EndTime)
+		case SortByFileSize:
+			less = tasks[i].FileSize < tasks[j].FileSize
+		case SortByFileName:
+			less = strings.ToLower(tasks[i].FileName) < strings.ToLower(tasks[j].FileName)
+		case SortByProgress:
+			less = tasks[i].Progress < tasks[j].Progress
+		case SortByStatus:
+			less = string(tasks[i].Status) < string(tasks[j].Status)
+		default:
+			less = tasks[i].StartTime.Before(tasks[j].StartTime)
+		}
+		
+		if order == SortDesc {
+			return !less
+		}
+		return less
+	})
+}
+
+// paginateTasks 对任务列表进行分页
+func (c *Client) paginateTasks(tasks []*types.TransferTask, offset, limit int) []*types.TransferTask {
+	if offset < 0 {
+		offset = 0
+	}
+	
+	if offset >= len(tasks) {
+		return []*types.TransferTask{}
+	}
+	
+	end := len(tasks)
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	
+	return tasks[offset:end]
+}
+
+// mergeTaskInfo 合并本地和服务器任务信息
+func (c *Client) mergeTaskInfo(local, server *types.TransferTask) *types.TransferTask {
+	// 创建合并后的任务副本
+	merged := *local
+	
+	// 服务器状态优先，除非本地状态更新
+	if server.Status == types.StatusCompleted || server.Status == types.StatusFailed {
+		merged.Status = server.Status
+		merged.EndTime = server.EndTime
+	}
+	
+	// 使用服务器的进度如果更新
+	if server.Progress > local.Progress {
+		merged.Progress = server.Progress
+	}
+	
+	// 合并分块信息
+	if len(server.Chunks) > 0 {
+		merged.Chunks = server.Chunks
+	}
+	
+	// 保留本地的客户端特有信息（如速度记录）
+	merged.ClientIP = local.ClientIP
+	
+	return &merged
 }
