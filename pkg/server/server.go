@@ -28,19 +28,19 @@ const (
 	ChunkSize = 1024 * 1024 // 1MB chunks
 )
 
-var UploadDir = "./uploads"
-
 var (
-	transferManager *types.TransferManager
-	mergeMutex      sync.Mutex // 防止重复合并的锁
+	mergeMutex sync.Mutex // 防止重复合并的锁
 )
 
 type Server struct {
-	Host          string
-	Port          int
-	TaskStore     string
-	UploadDir     string
-	deleteManager *DeleteManager // 新增：定时清理超时任务
+	Host            string
+	Port            int
+	TaskStore       string
+	UploadDir       string
+	deleteManager   *DeleteManager // 新增：定时清理超时任务
+	transferManager *types.TransferManager
+	closed          bool
+	mu              sync.RWMutex
 }
 
 func NewServer(host string, port int, taskStore string, uploadDir string) (s *Server, err error) {
@@ -51,29 +51,28 @@ func NewServer(host string, port int, taskStore string, uploadDir string) (s *Se
 		UploadDir: uploadDir,
 	}
 
-	if s.UploadDir != "" {
-		UploadDir = s.UploadDir
+	if s.UploadDir == "" {
+		s.UploadDir = "./uploads"
 	}
 
 	// Create upload directory
-	if err := os.MkdirAll(UploadDir, 0755); err != nil {
+	if err := os.MkdirAll(s.UploadDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create upload directory: %w", err)
 	}
 
 	// 初始化 TransferManager，使用新的轮转功能
-	transferManager = rotate.NewTransferManagerWithDefaultRotate(s.TaskStore)
-	defer transferManager.Close()
+	s.transferManager = rotate.NewTransferManagerWithDefaultRotate(s.TaskStore)
 
 	// 从文件中加载已有的任务记录
-	if err := transferManager.LoadTasks(); err != nil {
+	if err := s.transferManager.LoadTasks(); err != nil {
 		logrus.Warnf("Failed to load existing tasks: %v", err)
 	} else {
-		tasks := transferManager.GetAllTasks()
+		tasks := s.transferManager.GetAllTasks()
 		logrus.Infof("Loaded %d existing tasks from %s", len(tasks), s.TaskStore)
 	}
 
 	// 初始化 deleteManager，1小时超时，10分钟检查一次
-	s.deleteManager = NewDeleteManager(transferManager, UploadDir, time.Hour, 10*time.Minute)
+	s.deleteManager = NewDeleteManager(s.transferManager, time.Hour, 10*time.Minute)
 
 	return
 }
@@ -90,7 +89,6 @@ func (s *Server) Start() error {
 		api := app.Group("/api")
 		s.RegisterAPIRoutes(api)
 	}
-	// API routes
 
 	// 静态资源
 	app.Static("/assets", "./web/assets")
@@ -109,18 +107,18 @@ func (s *Server) Start() error {
 
 // RegisterAPIRoutes 抽离 API 路由注册
 func (s *Server) RegisterAPIRoutes(api fiber.Router) {
-	api.Post("/tasks", createTask)
-	api.Get("/tasks", getTasks)
-	api.Get("/tasks/:id", getTask)
-	api.Delete("/tasks/:id", deleteTask)
-	api.Post("/tasks/:id/cancel", cancelTask)
-	api.Get("/tasks/:id/chunks", getChunks)
-	api.Post("/tasks/:id/chunks/:chunkIndex", uploadChunk)
-	api.Get("/tasks/:id/download", downloadFile)
+	api.Post("/tasks", s.createTask)
+	api.Get("/tasks", s.getTasks)
+	api.Get("/tasks/:id", s.getTask)
+	api.Delete("/tasks/:id", s.deleteTask)
+	api.Post("/tasks/:id/cancel", s.cancelTask)
+	api.Get("/tasks/:id/chunks", s.getChunks)
+	api.Post("/tasks/:id/chunks/:chunkIndex", s.uploadChunk)
+	api.Get("/tasks/:id/download", s.downloadFile)
 }
 
 // createTask creates a new transfer task
-func createTask(c *fiber.Ctx) error {
+func (s *Server) createTask(c *fiber.Ctx) error {
 	var task types.TransferTask
 	if err := c.BodyParser(&task); err != nil {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid request body"})
@@ -139,6 +137,8 @@ func createTask(c *fiber.Ctx) error {
 	task.Speed = 0
 	// 初始化活跃时间，防止新任务被误删
 	task.LastActiveTime = time.Now()
+	// 锁定任务的上传目录，防止运行时修改导致路径不一致
+	task.UploadDir = s.UploadDir
 
 	// 记录客户端IP地址
 	task.ClientIP = getClientIP(c)
@@ -169,7 +169,7 @@ func createTask(c *fiber.Ctx) error {
 	}
 
 	// Add task to manager
-	transferManager.AddTask(&task)
+	s.transferManager.AddTask(&task)
 
 	return c.JSON(fiber.Map{
 		"message": "Task created successfully",
@@ -192,15 +192,15 @@ func getServerIP() string {
 }
 
 // getTasks returns all transfer tasks
-func getTasks(c *fiber.Ctx) error {
-	tasks := transferManager.GetAllTasks()
+func (s *Server) getTasks(c *fiber.Ctx) error {
+	tasks := s.transferManager.GetAllTasks()
 	return c.JSON(fiber.Map{"tasks": tasks})
 }
 
 // getTask returns a specific transfer task
-func getTask(c *fiber.Ctx) error {
+func (s *Server) getTask(c *fiber.Ctx) error {
 	id := c.Params("id")
-	task, exists := transferManager.GetTask(id)
+	task, exists := s.transferManager.GetTask(id)
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
@@ -212,15 +212,15 @@ func getTask(c *fiber.Ctx) error {
 }
 
 // deleteTask deletes a transfer task
-func deleteTask(c *fiber.Ctx) error {
+func (s *Server) deleteTask(c *fiber.Ctx) error {
 	id := c.Params("id")
-	_, exists := transferManager.GetTask(id)
+	task, exists := s.transferManager.GetTask(id)
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
 
 	// Delete the completed file if it exists
-	// filePath := filepath.Join(UploadDir, task.FileName)
+	// filePath := filepath.Join(task.UploadDir, task.FileName)
 	// if _, err := os.Stat(filePath); err == nil {
 	// 	if err := os.Remove(filePath); err != nil {
 	// 		logrus.Errorf("Failed to delete file %s: %v", filePath, err)
@@ -228,29 +228,33 @@ func deleteTask(c *fiber.Ctx) error {
 	// }
 
 	// Delete the chunk directory if it exists
-	chunkDir := filepath.Join(UploadDir, id)
+	chunkDir := filepath.Join(task.UploadDir, id)
 	if _, err := os.Stat(chunkDir); err == nil {
 		if err := os.RemoveAll(chunkDir); err != nil {
 			logrus.Errorf("Failed to delete chunk directory %s: %v", chunkDir, err)
 		}
 	}
 
-	transferManager.RemoveTask(id)
+	s.transferManager.RemoveTask(id)
 	return c.JSON(fiber.Map{"message": "Task deleted"})
 }
 
 // cancelTask cancels a transfer task
-func cancelTask(c *fiber.Ctx) error {
+func (s *Server) cancelTask(c *fiber.Ctx) error {
 	id := c.Params("id")
-	transferManager.UpdateTaskStatus(id, types.StatusCancelled, UploadDir)
+	task, exists := s.transferManager.GetTask(id)
+	if !exists {
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
+	}
+	s.transferManager.UpdateTaskStatus(id, types.StatusCancelled, task.UploadDir)
 	// 删除分块目录（已由 UpdateTaskStatus 自动处理）
 	return c.JSON(fiber.Map{"message": "Task cancelled and chunks deleted"})
 }
 
 // getChunks returns the chunks for a transfer task
-func getChunks(c *fiber.Ctx) error {
+func (s *Server) getChunks(c *fiber.Ctx) error {
 	id := c.Params("id")
-	task, exists := transferManager.GetTask(id)
+	task, exists := s.transferManager.GetTask(id)
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
@@ -262,10 +266,10 @@ func getChunks(c *fiber.Ctx) error {
 }
 
 // uploadChunk handles chunk upload
-func uploadChunk(c *fiber.Ctx) error {
+func (s *Server) uploadChunk(c *fiber.Ctx) error {
 	id := c.Params("id")
 	chunkIndexStr := c.Params("chunkIndex")
-	task, exists := transferManager.GetTask(id)
+	task, exists := s.transferManager.GetTask(id)
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
@@ -285,7 +289,7 @@ func uploadChunk(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to open chunk file"})
 	}
 	defer file.Close()
-	chunkDir := filepath.Join(UploadDir, id)
+	chunkDir := filepath.Join(task.UploadDir, id)
 	if err := os.MkdirAll(chunkDir, 0755); err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to create chunk directory"})
 	}
@@ -334,7 +338,7 @@ func uploadChunk(c *fiber.Ctx) error {
 	task.Mu.Unlock()
 
 	// 保存任务进度更新
-	transferManager.UpdateTaskProgress(task.ID, task.Progress, task.Speed)
+	s.transferManager.UpdateTaskProgress(task.ID, task.Progress, task.Speed)
 
 	if allUploaded {
 		mergeMutex.Lock()
@@ -349,13 +353,13 @@ func uploadChunk(c *fiber.Ctx) error {
 		}
 		task.Mu.RUnlock()
 		if allUploadedCheck {
-			if err := mergeChunks(task); err != nil {
+			if err := s.mergeChunks(task); err != nil {
 				logrus.Errorf("Failed to merge chunks for task %s: %v", task.ID, err)
-				transferManager.UpdateTaskStatus(task.ID, types.StatusFailed, UploadDir)
+				s.transferManager.UpdateTaskStatus(task.ID, types.StatusFailed, task.UploadDir)
 				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to merge chunks"})
 			}
 			logrus.Infof("File merged successfully for task %s", task.ID)
-			transferManager.UpdateTaskStatus(task.ID, types.StatusCompleted, UploadDir)
+			s.transferManager.UpdateTaskStatus(task.ID, types.StatusCompleted, task.UploadDir)
 		}
 	}
 	return c.JSON(fiber.Map{
@@ -382,22 +386,22 @@ func getAvailableFileName(uploadDir, baseName string) (string, error) {
 }
 
 // mergeChunks merges all chunks into the final file
-func mergeChunks(task *types.TransferTask) error {
+func (s *Server) mergeChunks(task *types.TransferTask) error {
 	var finalPath string
 	if task.RelativePath != "" {
 		// 目录结构与客户端保持一致，直接还原到 uploads/relativePath
-		finalPath = filepath.Join(UploadDir, task.RelativePath)
+		finalPath = filepath.Join(task.UploadDir, task.RelativePath)
 		if err := os.MkdirAll(filepath.Dir(finalPath), 0755); err != nil {
 			logrus.Errorf("Failed to create directory for %s: %v", finalPath, err)
 			return err
 		}
 	} else {
-		actualName, err := getAvailableFileName(UploadDir, task.FileName)
+		actualName, err := getAvailableFileName(task.UploadDir, task.FileName)
 		if err != nil {
 			logrus.Errorf("Failed to get available filename: %v", err)
 			return err
 		}
-		finalPath = filepath.Join(UploadDir, actualName)
+		finalPath = filepath.Join(task.UploadDir, actualName)
 		task.FileName = actualName
 	}
 
@@ -408,7 +412,7 @@ func mergeChunks(task *types.TransferTask) error {
 	}
 	defer finalFile.Close()
 
-	chunkDir := filepath.Join(UploadDir, task.ID)
+	chunkDir := filepath.Join(task.UploadDir, task.ID)
 	if _, err := os.Stat(chunkDir); os.IsNotExist(err) {
 		return fmt.Errorf("chunk directory does not exist: %s", chunkDir)
 	}
@@ -460,16 +464,16 @@ func cleanupChunks(chunkPaths []string, chunkDir string) {
 }
 
 // downloadFile serves the completed file for download
-func downloadFile(c *fiber.Ctx) error {
+func (s *Server) downloadFile(c *fiber.Ctx) error {
 	id := c.Params("id")
-	task, exists := transferManager.GetTask(id)
+	task, exists := s.transferManager.GetTask(id)
 	if !exists {
 		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Task not found"})
 	}
 	if task.Status != types.StatusCompleted {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "File not ready for download"})
 	}
-	filePath := filepath.Join(UploadDir, task.FileName)
+	filePath := filepath.Join(task.UploadDir, task.FileName)
 	return c.SendFile(filePath)
 }
 
@@ -501,10 +505,18 @@ func getClientIP(c *fiber.Ctx) string {
 
 // 新增：优雅关闭 Server 资源
 func (s *Server) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	
+	if s.closed {
+		return // 避免重复关闭
+	}
+	s.closed = true
+	
 	if s.deleteManager != nil {
 		s.deleteManager.Stop()
 	}
-	if transferManager != nil {
-		transferManager.Close()
+	if s.transferManager != nil {
+		s.transferManager.Close()
 	}
 }

@@ -39,6 +39,7 @@ type TransferTask struct {
 	Mu             sync.RWMutex   `json:"-"`
 	LastActiveTime time.Time      `json:"last_active_time"`
 	RelativePath   string         `json:"relative_path,omitempty"` // 新增：相对路径
+	UploadDir      string         `json:"upload_dir"`              // 新增：任务创建时锁定的上传目录
 }
 
 // Chunk represents a file chunk
