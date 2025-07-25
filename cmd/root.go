@@ -22,4 +22,5 @@ func Execute() error {
 func init() {
 	rootCmd.AddCommand(serverCmd)
 	rootCmd.AddCommand(clientCmd)
+	rootCmd.AddCommand(taskCmd)
 }

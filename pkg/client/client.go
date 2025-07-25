@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -90,6 +91,14 @@ type TaskListOptions struct {
 	Offset    int           `json:"offset,omitempty"`     // 偏移量
 }
 
+// TaskContext 任务上下文，包含任务级别的控制
+type TaskContext struct {
+	mu           sync.RWMutex
+	pauseChannel chan struct{}
+	cancelFunc   context.CancelFunc
+	isPaused     bool
+}
+
 // Client represents a file transfer client
 type Client struct {
 	httpClient       *http.Client
@@ -99,6 +108,10 @@ type Client struct {
 	progressMu       sync.RWMutex     // 保护进度回调的读写锁
 	speedRecords     map[string][]SpeedRecord // 每个任务的速度记录
 	speedMu          sync.RWMutex             // 保护速度记录的读写锁
+	
+	// 任务级别的暂停控制
+	taskContexts     map[string]*TaskContext // 每个任务的上下文
+	taskContextsMu   sync.RWMutex            // 保护任务上下文映射的读写锁
 }
 
 var (
@@ -245,6 +258,123 @@ func (c *Client) cleanupSpeedRecords(taskID string) {
 	delete(c.speedRecords, taskID)
 }
 
+// createTaskContext 为任务创建上下文和暂停控制
+func (c *Client) createTaskContext(taskID string) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	
+	taskCtx := &TaskContext{
+		pauseChannel: make(chan struct{}),
+		cancelFunc:   cancel,
+		isPaused:     false,
+	}
+	
+	c.taskContextsMu.Lock()
+	c.taskContexts[taskID] = taskCtx
+	c.taskContextsMu.Unlock()
+	
+	return ctx, cancel
+}
+
+// cleanupTaskContext 清理任务的上下文和暂停控制
+func (c *Client) cleanupTaskContext(taskID string) {
+	c.taskContextsMu.Lock()
+	defer c.taskContextsMu.Unlock()
+	
+	if taskCtx, exists := c.taskContexts[taskID]; exists {
+		taskCtx.mu.Lock()
+		if taskCtx.pauseChannel != nil {
+			close(taskCtx.pauseChannel)
+		}
+		taskCtx.cancelFunc()
+		taskCtx.mu.Unlock()
+		
+		delete(c.taskContexts, taskID)
+	}
+}
+
+// PauseUpload 暂停正在进行的上传任务（任务级别锁定）
+func (c *Client) PauseUpload(taskID string) error {
+	// 首先获取任务上下文
+	c.taskContextsMu.RLock()
+	taskCtx, exists := c.taskContexts[taskID]
+	c.taskContextsMu.RUnlock()
+	
+	if !exists {
+		return fmt.Errorf("task %s context not found", taskID)
+	}
+	
+	// 使用任务级别的锁
+	taskCtx.mu.Lock()
+	defer taskCtx.mu.Unlock()
+	
+	if taskCtx.isPaused {
+		return fmt.Errorf("task %s is already paused", taskID)
+	}
+	
+	// 更新本地任务状态
+	storeMu.Lock()
+	var targetTask *types.TransferTask
+	for _, task := range localTasks {
+		if task.ID == taskID {
+			if task.Status == types.StatusUploading {
+				task.Status = types.StatusPaused
+				targetTask = task
+				break
+			}
+		}
+	}
+	storeMu.Unlock()
+	
+	if targetTask == nil {
+		return fmt.Errorf("task %s not found or not in uploading state", taskID)
+	}
+	
+	taskCtx.isPaused = true
+	taskCtx.cancelFunc() // 取消上下文，停止上传
+	
+	logrus.Infof("Task %s paused", taskID)
+	return nil
+}
+
+// ResumeUploadByID 根据任务ID恢复上传（任务级别操作）
+func (c *Client) ResumeUploadByID(serverAddr, taskID string) error {
+	storeMu.Lock()
+	var targetTask *types.TransferTask
+	for _, task := range localTasks {
+		if task.ID == taskID && task.Status == types.StatusPaused {
+			task.Status = types.StatusUploading
+			targetTask = task
+			break
+		}
+	}
+	storeMu.Unlock()
+	
+	if targetTask == nil {
+		return fmt.Errorf("task %s not found or not paused", taskID)
+	}
+	
+	// 重新创建任务上下文
+	ctx, cancel := c.createTaskContext(taskID)
+	defer cancel()
+	
+	return c.resumeTaskUpload(ctx, serverAddr, targetTask)
+}
+
+// checkTaskPaused 检查任务是否被暂停（任务级别检查）
+func (c *Client) checkTaskPaused(taskID string) bool {
+	c.taskContextsMu.RLock()
+	taskCtx, exists := c.taskContexts[taskID]
+	c.taskContextsMu.RUnlock()
+	
+	if !exists {
+		return false
+	}
+	
+	taskCtx.mu.RLock()
+	defer taskCtx.mu.RUnlock()
+	return taskCtx.isPaused
+}
+
 // reportProgress 报告进度信息
 func (c *Client) reportProgress(task *types.TransferTask, startTime time.Time) {
 	callback := c.getProgressCallback()
@@ -346,6 +476,7 @@ func NewClient(taskStorePath string) *Client {
 		},
 		taskStorePath: taskStorePath,
 		speedRecords:  make(map[string][]SpeedRecord),
+		taskContexts:  make(map[string]*TaskContext),
 	}
 
 	// 初始化轮转管理器
@@ -364,6 +495,7 @@ func NewClientWithRotate(taskStorePath string, maxSize, maxBackups, maxAge int, 
 		},
 		taskStorePath: taskStorePath,
 		speedRecords:  make(map[string][]SpeedRecord),
+		taskContexts:  make(map[string]*TaskContext),
 	}
 
 	// 初始化自定义轮转管理器
@@ -424,6 +556,11 @@ func (c *Client) UploadFile(serverAddr, filePath string) error {
 
 // UploadFileWithRelativePath uploads a file to the server with a given relative path
 func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath string) error {
+	return c.UploadFileWithContext(context.Background(), serverAddr, filePath, relativePath)
+}
+
+// UploadFileWithContext uploads a file to the server with context support for cancellation
+func (c *Client) UploadFileWithContext(ctx context.Context, serverAddr, filePath, relativePath string) error {
 	// Check if file exists
 	fileInfo, err := os.Stat(filePath)
 	if err != nil {
@@ -447,6 +584,13 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 	}
 
 	logrus.Infof("Created transfer task: %s", taskID)
+
+	// 创建任务上下文
+	taskCtx, cancel := c.createTaskContext(taskID)
+	defer func() {
+		cancel()
+		c.cleanupTaskContext(taskID)
+	}()
 
 	// 新建本地任务
 	task := &types.TransferTask{
@@ -492,22 +636,36 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 	// 初始进度报告
 	c.reportProgress(task, startTime)
 
-	// 使用协程并发上传分块
+	// 使用协程并发上传分块，支持暂停检查
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
 	jobs := make(chan int, numChunks)
 
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
-		go c.chunkUploadWorker(serverAddr, task, &wg, jobs, fileMTime, filePath, startTime)
+		go c.chunkUploadWorkerWithContext(taskCtx, serverAddr, task, &wg, jobs, fileMTime, filePath, startTime)
 	}
 
 	for i := 0; i < numChunks; i++ {
-		jobs <- i
+		select {
+		case <-taskCtx.Done():
+			// 任务被取消或暂停
+			close(jobs)
+			wg.Wait()
+			return taskCtx.Err()
+		case jobs <- i:
+		}
 	}
 	close(jobs)
 
 	wg.Wait()
+
+	// 检查任务是否被暂停
+	if c.checkTaskPaused(taskID) {
+		c.reportProgress(task, startTime)
+		c.SaveLocalTasks()
+		return fmt.Errorf("task %s was paused", taskID)
+	}
 
 	// 检查所有分块是否上传成功
 	allChunksUploaded := true
@@ -545,23 +703,119 @@ func (c *Client) UploadFileWithRelativePath(serverAddr, filePath, relativePath s
 
 // UploadDirectory 递归上传目录下所有文件，保留相对路径
 func (c *Client) UploadDirectory(serverAddr, dirPath string) error {
-	return filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
+	return c.UploadDirectoryWithContext(context.Background(), serverAddr, dirPath)
+}
+
+// UploadDirectoryWithContext 递归上传目录下所有文件，支持上下文取消  
+func (c *Client) UploadDirectoryWithContext(ctx context.Context, serverAddr, dirPath string) error {
+	var filePaths []string
+	
+	// 收集所有文件路径
+	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if info.IsDir() {
-			return nil // 跳过目录
+		if !info.IsDir() {
+			filePaths = append(filePaths, path)
 		}
+		return nil
+	})
+	
+	if err != nil {
+		return err
+	}
+
+	// 使用信号量控制并发数
+	const maxConcurrency = 3
+	semaphore := make(chan struct{}, maxConcurrency)
+	
+	var wg sync.WaitGroup
+	var uploadErrors []error
+	var mu sync.Mutex
+
+	for _, path := range filePaths {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		relPath, err := filepath.Rel(dirPath, path)
 		if err != nil {
 			return err
 		}
-		return c.UploadFileWithRelativePath(serverAddr, path, relPath)
-	})
+
+		wg.Add(1)
+		go func(filePath, relativePath string) {
+			defer wg.Done()
+
+			// 获取信号量
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			if uploadErr := c.UploadFileWithContext(ctx, serverAddr, filePath, relativePath); uploadErr != nil {
+				mu.Lock()
+				uploadErrors = append(uploadErrors, fmt.Errorf("failed to upload %s: %w", relativePath, uploadErr))
+				mu.Unlock()
+			}
+		}(path, relPath)
+	}
+
+	// 等待所有上传完成
+	wg.Wait()
+
+	// 检查是否有上传错误
+	mu.Lock()
+	defer mu.Unlock()
+	if len(uploadErrors) > 0 {
+		return fmt.Errorf("directory upload completed with %d errors: %v", len(uploadErrors), uploadErrors[0])
+	}
+
+	return nil
 }
 
-// chunkUploadWorker 是一个并发上传分块的工作协程
-func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, wg *sync.WaitGroup, jobs <-chan int, fileMTime time.Time, filePath string, startTime time.Time) {
+// PauseDirectoryUpload 暂停目录上传中的所有任务
+func (c *Client) PauseDirectoryUpload(dirPath string) error {
+	var pausedTasks []string
+	
+	for _, task := range localTasks {
+		if task.Status == types.StatusUploading && strings.Contains(task.FileName, dirPath) {
+			if err := c.PauseUpload(task.ID); err == nil {
+				pausedTasks = append(pausedTasks, task.ID)
+			}
+		}
+	}
+	
+	if len(pausedTasks) > 0 {
+		logrus.Infof("Paused %d tasks for directory %s: %v", len(pausedTasks), dirPath, pausedTasks)
+		return nil
+	}
+	
+	return fmt.Errorf("no active upload tasks found for directory %s", dirPath)
+}
+
+// ResumeDirectoryUpload 恢复目录上传中的所有暂停任务
+func (c *Client) ResumeDirectoryUpload(serverAddr, dirPath string) error {
+	var resumedTasks []string
+	
+	for _, task := range localTasks {
+		if task.Status == types.StatusPaused && strings.Contains(task.FileName, dirPath) {
+			if err := c.ResumeUploadByID(serverAddr, task.ID); err == nil {
+				resumedTasks = append(resumedTasks, task.ID)
+			}
+		}
+	}
+	
+	if len(resumedTasks) > 0 {
+		logrus.Infof("Resumed %d tasks for directory %s: %v", len(resumedTasks), dirPath, resumedTasks)
+		return nil
+	}
+	
+	return fmt.Errorf("no paused upload tasks found for directory %s", dirPath)  
+}
+
+// chunkUploadWorkerWithContext 是一个支持上下文的并发上传分块工作协程
+func (c *Client) chunkUploadWorkerWithContext(ctx context.Context, serverAddr string, task *types.TransferTask, wg *sync.WaitGroup, jobs <-chan int, fileMTime time.Time, filePath string, startTime time.Time) {
 	defer wg.Done()
 
 	file, err := os.Open(filePath)
@@ -572,9 +826,18 @@ func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, 
 	defer file.Close()
 
 	for chunkIndex := range jobs {
-		if task.Status == types.StatusPaused {
+		select {
+		case <-ctx.Done():
+			// 上下文取消，退出工作器
+			return
+		default:
+		}
+
+		// 检查任务是否被暂停
+		if c.checkTaskPaused(task.ID) {
 			return
 		}
+
 		storeMu.Lock()
 		if task.Chunks[chunkIndex].Uploaded {
 			storeMu.Unlock()
@@ -589,6 +852,11 @@ func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, 
 			const maxRetries = 3
 			var uploadErr error
 			for i := 0; i < maxRetries; i++ {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+				}
 				uploadErr = c.uploadChunk(serverAddr, task.ID, chunkIndex, file, offset, chunkSize)
 				if uploadErr == nil {
 					break
@@ -617,6 +885,11 @@ func (c *Client) chunkUploadWorker(serverAddr string, task *types.TransferTask, 
 		const maxRetries = 3
 		var uploadErr error
 		for i := 0; i < maxRetries; i++ {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			uploadErr = c.uploadChunk(serverAddr, task.ID, chunkIndex, file, offset, chunkSize)
 			if uploadErr == nil {
 				break
@@ -891,6 +1164,11 @@ func (c *Client) ResumeLocalTask(serverAddr string, taskID string) error {
 
 // ResumeUpload 断点续传
 func (c *Client) ResumeUpload(serverAddr string, task *types.TransferTask) error {
+	return c.resumeTaskUpload(context.Background(), serverAddr, task)
+}
+
+// resumeTaskUpload 实际的任务恢复上传逻辑
+func (c *Client) resumeTaskUpload(ctx context.Context, serverAddr string, task *types.TransferTask) error {
 	file, err := os.Open(task.FileName)
 	if err != nil {
 		return fmt.Errorf("failed to open file: %w", err)
@@ -905,8 +1183,14 @@ func (c *Client) ResumeUpload(serverAddr string, task *types.TransferTask) error
 
 	numChunks := len(task.Chunks)
 	for i := 0; i < numChunks; i++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		// 检查本地状态
-		if task.Status == types.StatusPaused {
+		if c.checkTaskPaused(task.ID) {
 			logrus.Infof("Task %s paused locally", task.ID)
 			return nil
 		}

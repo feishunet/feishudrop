@@ -1,11 +1,14 @@
 package cmd
 
 import (
-	"gitlab.feishuwg.com/feishu/feishudrop/pkg/client"
+	"context"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
-	"os"
+	"gitlab.feishuwg.com/feishu/feishudrop/pkg/client"
 
 	"github.com/spf13/cobra"
 )
@@ -22,6 +25,20 @@ var clientCmd = &cobra.Command{
 	Short: "Start the file transfer client",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		c := client.NewClient(clientTaskStore)
+		
+		// 创建上下文用于优雅关闭
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		
+		// 设置信号处理
+		sigChan := make(chan os.Signal, 1)
+		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+		
+		go func() {
+			sig := <-sigChan
+			fmt.Printf("\nReceived signal %v, gracefully shutting down...\n", sig)
+			cancel()
+		}()
 		
 		// 如果启用进度追踪，设置进度回调
 		if enableProgress {
@@ -48,10 +65,11 @@ var clientCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
+		
 		if fileInfo.IsDir() {
-			return c.UploadDirectory(clientServerAddr, clientFile)
+			return c.UploadDirectoryWithContext(ctx, clientServerAddr, clientFile)
 		}
-		return c.UploadFile(clientServerAddr, clientFile)
+		return c.UploadFileWithContext(ctx, clientServerAddr, clientFile, fileInfo.Name())
 	},
 }
 
