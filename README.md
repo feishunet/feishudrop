@@ -27,7 +27,6 @@ func main() {
         ServerPort:          8080,
     }
     manager := feishudrop.NewManager(cfg)
-
     // 启动服务端（可选，若只做客户端可不启动）
     go manager.Server.Start()
 
