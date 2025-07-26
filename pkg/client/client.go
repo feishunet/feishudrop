@@ -319,6 +319,7 @@ func (c *Client) PauseUpload(taskID string) error {
 			if task.Status == types.StatusUploading {
 				task.Status = types.StatusPaused
 				targetTask = task
+				task.LastActiveTime = time.Now()
 				break
 			}
 		}
@@ -487,8 +488,12 @@ func NewClient(taskStorePath string) *Client {
 	// 加载本地任务，旧任务传输中状态切换为暂停
 	client.LoadLocalTasks()
 	for _, item := range localTasks {
+		// if item.Status != types.StatusCompleted {
+		// 	item.LastActiveTime = time.Now()
+		// }
 		if item.Status == types.StatusUploading {
 			item.Status = types.StatusPaused
+			item.LastActiveTime = time.Now()
 		}
 	}
 	client.SaveLocalTasks()
@@ -595,17 +600,18 @@ func (c *Client) UploadFileWithContext(ctx context.Context, serverAddr, filePath
 
 	// 新建本地任务
 	task := &types.TransferTask{
-		ID:           taskID,
-		FileName:     fileName,
-		FilePath:     filePath,
-		FileSize:     fileSize,
-		Status:       types.StatusUploading,
-		Progress:     0,
-		Speed:        0,
-		StartTime:    time.Now(),
-		FileHash:     fileHash,
-		ServerIP:     extractServerIP(serverAddr), // 记录服务器IP
-		RelativePath: relativePath,                // 新增
+		ID:             taskID,
+		FileName:       fileName,
+		FilePath:       filePath,
+		FileSize:       fileSize,
+		Status:         types.StatusUploading,
+		Progress:       0,
+		Speed:          0,
+		StartTime:      time.Now(),
+		FileHash:       fileHash,
+		ServerIP:       extractServerIP(serverAddr), // 记录服务器IP
+		LastActiveTime: time.Now(),
+		RelativePath:   relativePath, // 新增
 	}
 
 	// 记录开始时间用于进度追踪
@@ -910,6 +916,10 @@ func (c *Client) chunkUploadWorkerWithContext(ctx context.Context, serverAddr st
 		}
 		storeMu.Lock()
 		task.Chunks[chunkIndex].Uploaded = true
+		now := time.Now()
+		//根据切片传输耗时计算速度
+		task.Speed = float64(task.Progress) / float64((now.Sub(task.LastActiveTime).Milliseconds())) * 1000
+		task.LastActiveTime = now
 		task.Progress += int64(chunkSize)
 		storeMu.Unlock()
 
@@ -1101,6 +1111,7 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 			}
 			oldState = task.Status
 			task.Status = types.StatusUploading
+			task.LastActiveTime = time.Now()
 			targetTask = task
 			break
 		}
