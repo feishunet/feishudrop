@@ -1434,9 +1434,9 @@ func (c *Client) GetLocalTasks(options *TaskListOptions) []*types.TransferTask {
 				if item.ID == task.ID {
 					if task.Status == types.StatusUploading {
 						add := task.Progress - item.Progress
-						println(fmt.Sprintf("old progress:%d,now process:%d", item.Progress, task.Progress))
+						// println(fmt.Sprintf("old progress:%d,now process:%d", item.Progress, task.Progress))
 						task.Speed = float64(add) / float64(now.Sub(LastGetTime).Milliseconds()) * 1000
-						println("task speed:", task.Speed)
+						// println("task speed:", task.Speed)
 					} else {
 						task.Speed = 0
 					}
