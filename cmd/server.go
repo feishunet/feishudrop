@@ -23,7 +23,7 @@ var serverCmd = &cobra.Command{
 }
 
 func init() {
-	serverCmd.Flags().IntVarP(&serverPort, "port", "p", 8080, "Server port")
+	serverCmd.Flags().IntVarP(&serverPort, "port", "p", 9091, "Server port")
 	serverCmd.Flags().StringVarP(&serverHost, "host", "H", "0.0.0.0", "Server host")
 	serverCmd.Flags().StringVar(&serverTaskStore, "task-store", "./server_tasks.json", "Path to store server tasks")
 	serverCmd.Flags().StringVar(&serverUploadDir, "upload-dir", "./uploads", "Directory to store uploaded files")
