@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -1085,53 +1084,128 @@ func (c *Client) CancelTask(serverAddr, taskID string) error {
 
 // RetryTask retries a transfer task
 func (c *Client) RetryTask(serverAddr, taskID string) error {
-	return c.updateTaskStatus(serverAddr, taskID, "retry")
+	storeMu.Lock()
+	var oldState types.TransferStatus
+	var targetTask *types.TransferTask
+	for _, task := range localTasks {
+		if task.ID == taskID {
+			if task.Status != types.StatusPaused && task.Status != types.StatusFailed {
+				return fmt.Errorf("此任务无需重新传输")
+			}
+			oldState = task.Status
+			task.Status = types.StatusUploading
+			targetTask = task
+			break
+		}
+	}
+	if targetTask == nil {
+		println(len(localTasks))
+		return fmt.Errorf("task not found")
+	}
+	fileInfo, err := os.Stat(targetTask.FilePath)
+	if err != nil {
+		for _, tasks := range localTasks {
+			if tasks.ID == taskID {
+				tasks.Status = oldState
+				break
+			}
+		}
+		return err
+	}
+	storeMu.Unlock()
+	numChunks := 0
+	for _, item := range targetTask.Chunks {
+		if !item.Uploaded {
+			numChunks++
+		}
+	}
+	// 使用协程并发上传分块，支持暂停检查
+	var wg sync.WaitGroup
+	numWorkers := 4 // 并发上传的协程数量
+	jobs := make(chan int, numChunks)
+	taskCtx := context.Background()
+
+	startTime := time.Now()
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go c.chunkUploadWorkerWithContext(taskCtx, serverAddr, targetTask, &wg, jobs, fileInfo.ModTime(), targetTask.FilePath, startTime)
+	}
+
+	for i := 0; i < numChunks; i++ {
+		select {
+		case <-taskCtx.Done():
+			// 任务被取消或暂停
+			close(jobs)
+			wg.Wait()
+			return taskCtx.Err()
+		case jobs <- i:
+		}
+	}
+	close(jobs)
+
+	wg.Wait()
+
+	// 检查任务是否被暂停
+	if c.checkTaskPaused(taskID) {
+		c.reportProgress(targetTask, startTime)
+		c.SaveLocalTasks()
+		return fmt.Errorf("task %s was paused", taskID)
+	}
+
+	// 检查所有分块是否上传成功
+	allChunksUploaded := true
+	for _, chunk := range targetTask.Chunks {
+		if !chunk.Uploaded {
+			allChunksUploaded = false
+			break
+		}
+	}
+
+	if allChunksUploaded {
+		targetTask.Status = types.StatusCompleted
+		targetTask.EndTime = time.Now()
+		logrus.Infof("All chunks uploaded successfully!")
+	} else {
+		targetTask.Status = types.StatusFailed
+		targetTask.EndTime = time.Now()
+		logrus.Errorf("Some chunks failed to upload")
+	}
+
+	// 最终进度报告
+	c.reportProgress(targetTask, startTime)
+
+	// 清理速度记录
+	c.cleanupSpeedRecords(targetTask.ID)
+
+	// 保存任务记录
+	c.SaveLocalTasks()
+
+	// 清理过期的成功任务记录（保留最近30天）
+	c.cleanupOldTasks()
+
+	return nil
+
 }
 
 // updateTaskStatus updates the status of a transfer task
 func (c *Client) updateTaskStatus(serverAddr, taskID, action string) error {
-	// 首先获取任务上下文
-	c.taskContextsMu.RLock()
-	taskCtx, exists := c.taskContexts[taskID]
-	c.taskContextsMu.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("task %s context not found", taskID)
-	}
-
-	// 使用任务级别的锁
-	taskCtx.mu.Lock()
-
-	// 更新本地任务状态
-	storeMu.Lock()
-	var targetTask *types.TransferTask
-	for _, task := range localTasks {
-		if task.ID == taskID {
-			if task.Status == types.StatusUploading {
-				task.Status = types.StatusUploading
-				targetTask = task
-				break
-			}
-		}
-	}
-	defer taskCtx.mu.Unlock()
-
-	storeMu.Unlock()
-	file, err := os.Open(targetTask.FilePath)
+	resp, err := c.httpClient.Post(
+		fmt.Sprintf("%s/api/tasks/%s/%s", serverAddr, taskID, action),
+		"application/json",
+		nil,
+	)
 	if err != nil {
-		return errors.New("文件不存在或已变更路径,请重新传输")
+		return err
 	}
-	defer file.Close()
-	//获取切片实例
-	for _, item := range targetTask.Chunks {
-		if item.Uploaded {
-			continue
-		}
-		if err := c.uploadChunk(serverAddr, taskID, item.Index, file, item.Offset, int(item.Size), 0); err != nil {
-			return err
-		}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("server returned %d: %s", resp.StatusCode, string(body))
 	}
+
 	return nil
+
 }
 
 // GetTasks gets all transfer tasks
