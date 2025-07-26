@@ -37,6 +37,7 @@ type TransferTask struct {
 	ClientIP       string         `json:"client_ip,omitempty"` // 客户端IP地址
 	ServerIP       string         `json:"server_ip,omitempty"` // 服务器IP地址
 	Mu             sync.RWMutex   `json:"-"`
+	FilePath       string         `json:"file_path"`
 	LastActiveTime time.Time      `json:"last_active_time"`
 	RelativePath   string         `json:"relative_path,omitempty"` // 新增：相对路径
 	UploadDir      string         `json:"upload_dir"`              // 新增：任务创建时锁定的上传目录

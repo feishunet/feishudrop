@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -597,6 +598,7 @@ func (c *Client) UploadFileWithContext(ctx context.Context, serverAddr, filePath
 	task := &types.TransferTask{
 		ID:           taskID,
 		FileName:     fileName,
+		FilePath:     filePath,
 		FileSize:     fileSize,
 		Status:       types.StatusUploading,
 		Progress:     0,
@@ -1088,21 +1090,47 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 
 // updateTaskStatus updates the status of a transfer task
 func (c *Client) updateTaskStatus(serverAddr, taskID, action string) error {
-	resp, err := c.httpClient.Post(
-		fmt.Sprintf("%s/api/tasks/%s/%s", serverAddr, taskID, action),
-		"application/json",
-		nil,
-	)
+	// 首先获取任务上下文
+	c.taskContextsMu.RLock()
+	taskCtx, exists := c.taskContexts[taskID]
+	c.taskContextsMu.RUnlock()
+
+	if !exists {
+		return fmt.Errorf("task %s context not found", taskID)
+	}
+
+	// 使用任务级别的锁
+	taskCtx.mu.Lock()
+
+	// 更新本地任务状态
+	storeMu.Lock()
+	var targetTask *types.TransferTask
+	for _, task := range localTasks {
+		if task.ID == taskID {
+			if task.Status == types.StatusUploading {
+				task.Status = types.StatusUploading
+				targetTask = task
+				break
+			}
+		}
+	}
+	defer taskCtx.mu.Unlock()
+
+	storeMu.Unlock()
+	file, err := os.Open(targetTask.FilePath)
 	if err != nil {
-		return err
+		return errors.New("文件不存在或已变更路径,请重新传输")
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("server returned %d: %s", resp.StatusCode, string(body))
+	defer file.Close()
+	//获取切片实例
+	for _, item := range targetTask.Chunks {
+		if item.Uploaded {
+			continue
+		}
+		if err := c.uploadChunk(serverAddr, taskID, item.Index, file, item.Offset, int(item.Size), 0); err != nil {
+			return err
+		}
 	}
-
 	return nil
 }
 
