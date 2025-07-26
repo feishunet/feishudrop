@@ -1452,7 +1452,15 @@ func (c *Client) GetLocalTasks(options *TaskListOptions) []*types.TransferTask {
 		list = append(list, *item)
 	}
 	LastGetList = list
+	reverse(tasks)
 	return tasks
+}
+
+// 倒序排列以将最新的放到最前
+func reverse[T any](s []T) {
+	for i, j := 0, len(s)-1; i < j; i, j = i+1, j-1 {
+		s[i], s[j] = s[j], s[i]
+	}
 }
 
 // GetLocalTasksCount 获取本地任务总数量
