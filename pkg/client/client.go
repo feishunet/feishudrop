@@ -1136,7 +1136,9 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
 	jobs := make(chan int, numChunks)
-	taskCtx := context.Background()
+	// taskCtx := context.Background()
+	taskCtx, cancel := c.createTaskContext(taskID)
+	defer cancel()
 
 	startTime := time.Now()
 	for i := 0; i < numWorkers; i++ {
