@@ -273,6 +273,7 @@ func (c *Client) createTaskContext(taskID string) (context.Context, context.Canc
 	c.taskContextsMu.Unlock()
 
 	return ctx, cancel
+
 }
 
 // cleanupTaskContext 清理任务的上下文和暂停控制
@@ -917,8 +918,6 @@ func (c *Client) chunkUploadWorkerWithContext(ctx context.Context, serverAddr st
 		storeMu.Lock()
 		task.Chunks[chunkIndex].Uploaded = true
 		now := time.Now()
-		//根据切片传输耗时计算速度
-		task.Speed = float64(task.Progress) / float64((now.Sub(task.LastActiveTime).Milliseconds())) * 1000
 		task.LastActiveTime = now
 		task.Progress += int64(chunkSize)
 		storeMu.Unlock()
@@ -1111,7 +1110,8 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 			}
 			oldState = task.Status
 			task.Status = types.StatusUploading
-			task.LastActiveTime = time.Now()
+			task.Speed = 0
+			// task.LastActiveTime = time.Now()
 			targetTask = task
 			break
 		}
@@ -1262,7 +1262,18 @@ func (c *Client) DeleteTask(serverAddr, taskID string) error {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("server returned %d: %s", resp.StatusCode, string(body))
 	}
+	for index, item := range localTasks {
+		if item.ID == taskID {
+			localTasks = append(localTasks[:index], localTasks[index+1:]...)
 
+			// 保存任务记录
+			c.SaveLocalTasks()
+
+			// 清理过期的成功任务记录（保留最近30天）
+			c.cleanupOldTasks()
+			break
+		}
+	}
 	return nil
 }
 
@@ -1390,6 +1401,9 @@ func (c *Client) checkTaskReLoad() {
 	c.LoadLocalTasks()
 }
 
+var LastGetTime time.Time
+var LastGetList []types.TransferTask
+
 // GetLocalTasks 获取本地任务列表
 func (c *Client) GetLocalTasks(options *TaskListOptions) []*types.TransferTask {
 	storeMu.Lock()
@@ -1413,7 +1427,31 @@ func (c *Client) GetLocalTasks(options *TaskListOptions) []*types.TransferTask {
 	if options != nil && (options.Limit > 0 || options.Offset > 0) {
 		tasks = c.paginateTasks(tasks, options.Offset, options.Limit)
 	}
-
+	if !LastGetTime.IsZero() {
+		now := time.Now()
+		for _, task := range tasks {
+			for _, item := range LastGetList {
+				if item.ID == task.ID {
+					if task.Status == types.StatusUploading {
+						add := task.Progress - item.Progress
+						println(fmt.Sprintf("old progress:%d,now process:%d", item.Progress, task.Progress))
+						task.Speed = float64(add) / float64(now.Sub(LastGetTime).Milliseconds()) * 1000
+						println("task speed:", task.Speed)
+					} else {
+						task.Speed = 0
+					}
+				}
+			}
+		}
+		LastGetTime = now
+	} else {
+		LastGetTime = time.Now()
+	}
+	var list []types.TransferTask
+	for _, item := range tasks {
+		list = append(list, *item)
+	}
+	LastGetList = list
 	return tasks
 }
 
