@@ -586,13 +586,6 @@ func (c *Client) UploadFileWithContext(ctx context.Context, serverAddr, filePath
 
 	logrus.Infof("Created transfer task: %s", taskID)
 
-	// 创建任务上下文
-	taskCtx, cancel := c.createTaskContext(taskID)
-	defer func() {
-		cancel()
-		c.cleanupTaskContext(taskID)
-	}()
-
 	// 新建本地任务
 	task := &types.TransferTask{
 		ID:           taskID,
@@ -642,6 +635,13 @@ func (c *Client) UploadFileWithContext(ctx context.Context, serverAddr, filePath
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
 	jobs := make(chan int, numChunks)
+
+	// 创建任务上下文
+	taskCtx, cancel := c.createTaskContext(taskID)
+	defer func() {
+		cancel()
+		c.cleanupTaskContext(taskID)
+	}()
 
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
@@ -1113,12 +1113,12 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 		return err
 	}
 	storeMu.Unlock()
-	numChunks := 0
-	for _, item := range targetTask.Chunks {
-		if !item.Uploaded {
-			numChunks++
-		}
-	}
+	numChunks := len(targetTask.Chunks)
+	// for _, item := range targetTask.Chunks {
+	// 	if !item.Uploaded {
+	// 		numChunks++
+	// 	}
+	// }
 	// 使用协程并发上传分块，支持暂停检查
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
