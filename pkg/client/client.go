@@ -484,7 +484,14 @@ func NewClient(taskStorePath string) *Client {
 	if taskStorePath != "" {
 		client.rotator = rotate.NewDefaultRotator(taskStorePath)
 	}
-
+	// 加载本地任务，旧任务传输中状态切换为暂停
+	client.LoadLocalTasks()
+	for _, item := range localTasks {
+		if item.Status == types.StatusUploading {
+			item.Status = types.StatusPaused
+		}
+	}
+	client.SaveLocalTasks()
 	return client
 }
 
@@ -1114,11 +1121,6 @@ func (c *Client) RetryTask(serverAddr, taskID string) error {
 	}
 	storeMu.Unlock()
 	numChunks := len(targetTask.Chunks)
-	// for _, item := range targetTask.Chunks {
-	// 	if !item.Uploaded {
-	// 		numChunks++
-	// 	}
-	// }
 	// 使用协程并发上传分块，支持暂停检查
 	var wg sync.WaitGroup
 	numWorkers := 4 // 并发上传的协程数量
