@@ -507,12 +507,12 @@ func getClientIP(c *fiber.Ctx) string {
 func (s *Server) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	
+
 	if s.closed {
 		return // 避免重复关闭
 	}
 	s.closed = true
-	
+
 	if s.deleteManager != nil {
 		s.deleteManager.Stop()
 	}
