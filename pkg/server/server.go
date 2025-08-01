@@ -41,6 +41,7 @@ type Server struct {
 	transferManager *types.TransferManager
 	closed          bool
 	mu              sync.RWMutex
+	app             *fiber.App
 }
 
 func NewServer(host string, port int, taskStore string, uploadDir string) (s *Server, err error) {
@@ -102,6 +103,7 @@ func (s *Server) Start() error {
 
 	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
 	logrus.Infof("Starting server on %s", addr)
+	s.app = app
 	return app.Listen(addr)
 }
 
@@ -512,7 +514,9 @@ func (s *Server) Close() {
 		return // 避免重复关闭
 	}
 	s.closed = true
-
+	if s.app != nil {
+		s.app.Shutdown()
+	}
 	if s.deleteManager != nil {
 		s.deleteManager.Stop()
 	}
